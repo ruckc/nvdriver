@@ -629,6 +629,47 @@ void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u
     pr_info("nvidia_rs: Pascal GDDR5X timings applied (profile=%u): t0 %u -> %u, t1 %u -> %u\n",
             profile, from_t0, to_t0, from_t1, to_t1);
 }
+static bool gm107_p0_boost;
+module_param(gm107_p0_boost, bool, 0400);
+MODULE_PARM_DESC(gm107_p0_boost, "Opt-in GM107 graphics clock boost on the qualified EVGA GTX 750 Ti (10de:1380, 3842:3751) only: raised once per runtime session after engine bring-up, restored and verified when the session ends; any other board or entry state keeps its clock (default: 0)");
+bool nv_rs_gm107_p0_boost(void) { return gm107_p0_boost; }
+/* Subsystem device in bits 31:16, subsystem vendor in bits 15:0. */
+u32 nv_rs_pci_subsystem_id(struct nv_rs_pci *pci)
+{
+    struct device *device = pci ? nv_rs_pci_device(pci) : NULL;
+    struct pci_dev *pdev;
+    if (!device)
+        return 0;
+    pdev = to_pci_dev(device);
+    return ((u32)pdev->subsystem_device << 16) | pdev->subsystem_vendor;
+}
+/* One line per boost or restore outcome. The state index is nv_rs_core
+ * gm107_p0_attach::State; kind is 1 unsupported board, 2 register access error
+ * (value = status), 3 unexpected read-back, 4 timeout, 0 none. */
+void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 offset, u32 value)
+{
+    static const char *const states[] = {
+        "off",
+        "refused, clock left as found",
+        "transition failed, entry state restored and verified",
+        "transition failed, RECOVERY NOT CONFIRMED, clock state unknown",
+        "boosted and verified",
+        "entry state restored and verified",
+        "RESTORE FAILED, clock state unknown",
+        "DEVICE LOST, restore skipped without register access",
+    };
+    const char *text = state < ARRAY_SIZE(states) ? states[state] : "unknown state";
+    if (!pci)
+        return;
+    if (state == 3 || state >= 6)
+        dev_err(nv_rs_pci_device(pci),
+                "GM107 P0 boost: %s (state %u, cause %u, register 0x%06x, value 0x%08x)\n",
+                text, state, kind, offset, value);
+    else
+        dev_info(nv_rs_pci_device(pci),
+                 "GM107 P0 boost: %s (state %u, cause %u, register 0x%06x, value 0x%08x)\n",
+                 text, state, kind, offset, value);
+}
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
     pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",

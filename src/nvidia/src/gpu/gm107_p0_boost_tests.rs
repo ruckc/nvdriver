@@ -980,3 +980,7 @@ fn a_restore_that_reports_success_after_a_silently_dropped_write_is_complete() {
         "silently dropped write, restore incomplete ((register, got, expected)): {incomplete:#x?}"
     );
 }
+
+// The attachment tests use this module's register mock and helpers.
+#[path = "gm107_p0_attach_tests.rs"]
+mod attach;

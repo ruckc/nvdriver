@@ -54,6 +54,17 @@ unsafe extern "C" {
     fn nv_rs_gddr5x_timing_profile() -> u32;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
+    fn nv_rs_gm107_p0_boost() -> bool;
+    fn nv_rs_gm107_p0_boost_log(
+        pci: *mut core::ffi::c_void,
+        state: u32,
+        kind: u32,
+        offset: u32,
+        value: u32,
+    );
+    fn nv_rs_is_runtime_kthread() -> bool;
+    fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
+    fn nv_rs_pci_subsystem_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_bdf(
         pci: *mut core::ffi::c_void,
         domain: *mut u16,
@@ -3145,10 +3156,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
+            // The engines are active and no client has been admitted: the first
+            // `nv_rs_runtime_park_wait` below publishes the session. An unconfirmed clock
+            // state ends the bring-up through the teardown below.
+            let mut gm107_boost = gm107_boost_start(lease);
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-            let mut park_err: Option<i32> = None;
-            loop {
+            let mut park_err: Option<i32> = gm107_boost.state().is_failure().then_some(-5);
+            while park_err.is_none() {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
@@ -3162,7 +3177,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            let mut restore_err: Option<i32> = None;
+            // Every end of the session (remove, module exit, suspend, runtime suspend,
+            // shutdown, AER, failed bring-up) leaves the park loop here, with the engines
+            // still active.
+            let mut restore_err: Option<i32> = gm107_boost_stop(lease, &mut gm107_boost);
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
@@ -3242,6 +3260,74 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         Err(-95)
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_boost_report(
+    pci: *mut core::ffi::c_void,
+    attachment: &nv_rs_core::gpu::gm107_p0_attach::Attachment,
+) {
+    let [kind, offset, value] = nv_rs_core::gpu::gm107_p0_attach::cause_words(attachment.cause());
+    unsafe { nv_rs_gm107_p0_boost_log(pci, attachment.state() as u32, kind, offset, value) };
+}
+
+/// Opt-in graphics clock boost of the qualified GM107 board (`gm107_p0_boost=1`, default
+/// off), run once per runtime session by the runtime thread. The library call refuses every
+/// other board and entry state; no board rule is repeated here. With the parameter off no
+/// lock is taken, no register is read and nothing is logged. A direct diagnostic open does
+/// not park and serves no client, so it does not boost.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Attachment {
+    let mut attachment = nv_rs_core::gpu::gm107_p0_attach::Attachment::new(unsafe {
+        nv_rs_gm107_p0_boost() && nv_rs_is_runtime_kthread()
+    });
+    if !attachment.wants_start() {
+        return attachment;
+    }
+    let pci = lease.pci_token();
+    // The identity comes from the PCI device behind the register backend.
+    let subsystem = unsafe { nv_rs_pci_subsystem_id(pci) };
+    match lease
+        .device()
+        .and_then(|device| unsafe { lease.lock_register_io() }.map(|guard| (device, guard)))
+    {
+        Ok((device, mut guard)) => {
+            attachment.start(&mut guard, device, subsystem, |us| unsafe {
+                nv_rs_os_busy_us(us)
+            })
+        }
+        Err(_) => attachment.no_access(),
+    };
+    gm107_boost_report(pci, &attachment);
+    attachment
+}
+
+/// Ends the session's boost: one restore, bounded by the library's polls, while the runtime
+/// thread still owns the engines. A device that is removed, disconnected or revoked for a
+/// lost-device suspend gets no register access. Returns the errno the session ends with when
+/// the clock state is not confirmed (`-EIO`), as the Pascal restores below do.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_boost_stop(
+    lease: &GpuLease,
+    attachment: &mut nv_rs_core::gpu::gm107_p0_attach::Attachment,
+) -> Option<i32> {
+    if !attachment.holds_saved() {
+        return None;
+    }
+    let pci = lease.pci_token();
+    let lost = unsafe {
+        nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
+    };
+    match (!lost).then(|| unsafe { lease.lock_register_io() }) {
+        Some(Ok(mut guard)) => {
+            attachment.stop(&mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
+        }
+        _ => attachment.no_access(),
+    };
+    gm107_boost_report(pci, attachment);
+    attachment.state().is_failure().then_some(-5)
 }
 
 /// Resolves the effective opt-in downward VRAM ceiling (MiB) for `pci`, honoring
