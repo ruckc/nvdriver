@@ -1791,7 +1791,7 @@ pub(crate) unsafe fn set_vaspace_page_directory(
     root_phys: Option<u64>,
     require_gsp_unset: bool,
 ) -> nv_rs_abi::NvStatus {
-    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, 512, true, require_gsp_unset) }
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, 512, true, false, require_gsp_unset) }
         .status()
 }
 
@@ -1836,11 +1836,25 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     entries: u32,
     sysmem: bool,
 ) -> NvStatus {
-    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, false) }.status()
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, false, false) }.status()
+}
+
+/// NVD-18: [`set_vaspace_page_directory_full`] with the directory's MMU format: `v1` for a Maxwell (version 1) tree.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_vaspace_page_directory_fmt(
+    client: u32,
+    handle: u32,
+    root_phys: Option<u64>,
+    entries: u32,
+    sysmem: bool,
+    v1: bool,
+) -> NvStatus {
+    unsafe { set_vaspace_page_directory_staged(client, handle, root_phys, entries, sysmem, v1, false) }.status()
 }
 
 /// Commits or revokes an externally owned `0x90f1` VA space page directory with explicit
-/// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem).
+/// entry count and aperture (`sysmem = true` for coherent system memory, `false` for vidmem);
+/// `v1` for a Maxwell (MMU format version 1) tree.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory_staged(
     client: u32,
@@ -1848,6 +1862,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
     root_phys: Option<u64>,
     entries: u32,
     sysmem: bool,
+    v1: bool,
     require_gsp_unset: bool,
 ) -> PageDirectoryUpdate {
     unsafe {
@@ -1855,7 +1870,12 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
         if ptr.is_null() {
             return PageDirectoryUpdate::Confirmed(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir { address, entries, sysmem });
+        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
+            address,
+            entries,
+            sysmem,
+            v1,
+        });
         if dir.is_none() {
             match crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
                 Some(reply) => {
@@ -1883,6 +1903,18 @@ pub(crate) unsafe fn set_vaspace_page_directory_staged(
         }
         PageDirectoryUpdate::Confirmed(st)
     }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn set_vaspace_page_directory_fmt(
+    _client: u32,
+    _handle: u32,
+    _root_phys: Option<u64>,
+    _entries: u32,
+    _sysmem: bool,
+    _v1: bool,
+) -> nv_rs_abi::NvStatus {
+    nv_rs_core::rmapi::status::OK
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2604,6 +2636,16 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             vram_probed,
         )?;
+        // NVD-22 (local): Maxwell's page geometry for the RM memory allocator (no 2 MiB pages; the GPU's big pages)
+        if let Some(big_128k) = (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|e| e.maxwell_big_page_128k())
+        {
+            nv_rs_core::rmapi::memory::MAXWELL_BIG_PAGE.store(
+                if big_128k { 0x2_0000 } else { 0x1_0000 },
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let (_legacy_cursor, _legacy_floor, legacy_video_last) =
             nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
         let mut legacy_uuid = [0u8; 16];
@@ -2943,6 +2985,17 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         flush_gpu_tlb(gpu_id, pdb_phys);
         nv_rs_rmapi_node_unlock();
         true
+    }
+}
+
+/// NVD-18: `Some(big_128k)` when `gpu_id` is a Maxwell GPU (MMU format version 1), with the big page size the GPU
+/// runs (`0x100c80` bit 0: 0 = 128 KiB, 1 = 64 KiB); `None` otherwise.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn maxwell_mmu(gpu_id: u32) -> Option<bool> {
+    unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)?
+            .maxwell_big_page_128k()
     }
 }
 

@@ -830,6 +830,7 @@ fn compare_original_channel() {
                             address: number(fields[3]),
                             entries: number(fields[4]) as u32,
                             sysmem: fields[5] != "1",
+                            v1: false,
                         }),
                     );
                     if result != status::OK {

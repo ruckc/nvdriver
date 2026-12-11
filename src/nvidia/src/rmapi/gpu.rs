@@ -7977,6 +7977,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x503c under a subdevice (`_nv059452rm`).
     fn third_party_p2p(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        // NVD-21: stock 580 refuses NV50_THIRD_PARTY_P2P on Maxwell (NV_ERR_NOT_SUPPORTED, seen on a GM107), and CUDA
+        // then registers no vidmem with it.
+        if let Some(device) = self.device_above(object) {
+            if self
+                .gpus
+                .facts(device.gpu_id)
+                .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120))
+            {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let result = vaspace::p2p_type(params);
         if result != status::OK {
             return result;
@@ -9008,6 +9019,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 class_on: &class_on,
             },
         );
+        self.engine
+            .note(9, object.class, result.0, object.parent, object.handle);
         if result != status::OK {
             return result;
         }

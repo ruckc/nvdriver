@@ -4147,6 +4147,7 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
                 address: root,
                 entries: 512,
                 sysmem: false,
+                v1: false,
             }),
         );
     }
@@ -5197,6 +5198,7 @@ fn post_alloc_virtual_sparse(
                 address: root,
                 entries: 512,
                 sysmem: false,
+                v1: false,
             }),
         );
     }
@@ -5437,6 +5439,7 @@ fn post_alloc(
                                 address: root,
                                 entries: 512,
                                 sysmem: false,
+                                v1: false,
                             }),
                         );
                     }
@@ -5545,6 +5548,7 @@ fn post_alloc(
                                 address: root,
                                 entries: 512,
                                 sysmem: false,
+                                v1: false,
                             }),
                         );
                     }

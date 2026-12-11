@@ -2363,6 +2363,460 @@ impl PascalFlushPage {
     }
 }
 
+unsafe extern "C" {
+    fn nv_rs_nvd9_log(tag: u32, a: u32, b: u32, c: u32, d: u32);
+}
+
+/// NVD-13 (local experiment, R1, Tesla M10 only): GM107's FECS/GPCCS images, regions 0-3 of the GR
+/// netlist record (descriptor `0x1147e08`, added to `gm20x.fw` by the local extractor change),
+/// decoded in sleepable context before BAR0 is locked.
+struct Nvd13Images {
+    netlist: nvdec_bringup::Storage,
+    bytes: usize,
+    /// (offset, length) of FECS data, FECS code, GPCCS data and GPCCS code in the decoded netlist.
+    regions: [(usize, usize); 4],
+    /// NVD-20: (offset, length) of sw_bundle_init, sw_ctx, sw_nonctx and sw_method_init (regions 4-7); (0, 0) if absent.
+    lists: [(usize, usize); 4],
+}
+
+impl Nvd13Images {
+    fn region(&self, index: usize) -> &[u8] {
+        let (offset, length) = self.regions[index];
+        // The storage is exclusively owned and holds `bytes` decoded bytes; the offsets were taken
+        // from the netlist parsed over those same bytes.
+        let all = unsafe {
+            core::slice::from_raw_parts(self.netlist.pointer.cast::<u8>().as_ptr(), self.bytes)
+        };
+        all.get(offset..offset + length).unwrap_or(&[])
+    }
+
+    /// NVD-20: list `index` (0 bundle, 1 ctx, 2 nonctx, 3 method).
+    fn list(&self, index: usize) -> &[u8] {
+        let (offset, length) = self.lists[index];
+        let all = unsafe {
+            core::slice::from_raw_parts(self.netlist.pointer.cast::<u8>().as_ptr(), self.bytes)
+        };
+        all.get(offset..offset + length).unwrap_or(&[])
+    }
+}
+
+/// NVD-20: the BAR0 guard as the shared sequences' register access; a failed access reads as all-ones and is counted.
+#[cfg(not(nv_rs_edu_guest))]
+struct Nvd20Guard<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    errors: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl crate::rmapi_engine::Nvd20Io for Nvd20Guard<'_> {
+    fn rd(&mut self, addr: u32) -> u32 {
+        match self.guard.read(addr) {
+            Ok(v) => v,
+            Err(_) => {
+                self.errors += 1;
+                u32::MAX
+            }
+        }
+    }
+    fn wr(&mut self, addr: u32, val: u32) {
+        if self.guard.write(addr, val).is_err() {
+            self.errors += 1;
+        }
+    }
+    fn udelay(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+}
+
+/// NVD-20 (R2): GM107 graphics non-context init, after the GR reset and before the FECS/GPCCS load.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn nvd20_r2(guard: &mut LockedGpuRegisters, images: &Nvd13Images) {
+    let mut io = Nvd20Guard { guard, errors: 0 };
+    let topo = crate::rmapi_engine::nvd20_topology(&mut io);
+    nvd13_log(
+        0x50,
+        topo.gpc_nr | (topo.rop_nr << 8) | (topo.tpc_total << 16),
+        topo.tpc_nr[0] | (topo.ppc_mask[0] << 8),
+        topo.ppc_tpc_mask[0][0] | (topo.ppc_tpc_mask[0][1] << 16),
+        images.list(2).len() as u32,
+    );
+    if topo.gpc_nr == 0 || topo.tpc_total == 0 {
+        return;
+    }
+    let (pairs, idle) = crate::rmapi_engine::nvd20_gr_init(&mut io, &topo, images.list(2));
+    let errors = io.errors;
+    let (a, b, c) = (
+        crate::rmapi_engine::Nvd20Io::rd(&mut io, 0x40_0700),
+        crate::rmapi_engine::Nvd20Io::rd(&mut io, 0x40_060c),
+        crate::rmapi_engine::Nvd20Io::rd(&mut io, 0x40_0500),
+    );
+    nvd13_log(0x51, pairs, idle, errors, a);
+    nvd13_log(0x52, b, c, crate::rmapi_engine::Nvd20Io::rd(&mut io, 0x41_88ac), crate::rmapi_engine::Nvd20Io::rd(&mut io, 0x40_8850));
+}
+
+const NVD13_NETLIST_GM107: u32 = 0x114_7e08;
+const NVD13_NETLIST_BYTES: usize = 0x2_0000;
+const NVD13_FECS: u32 = 0x40_9000;
+const NVD13_GPCCS: u32 = 0x41_a000;
+
+#[inline(never)]
+fn nvd13_log(tag: u32, a: u32, b: u32, c: u32, d: u32) {
+    unsafe { nv_rs_nvd9_log(tag, a, b, c, d) };
+}
+
+#[inline(never)]
+fn nvd13_prepare(firmware: &Result<LoadedPack, firmware_pack::Error>) -> Option<Nvd13Images> {
+    use nv_rs_core::gpu::{firmware_unpack, gr_netlist};
+    let Ok(loaded) = firmware else {
+        nvd13_log(0x30, 1, 0, 0, 0);
+        return None;
+    };
+    let Ok(pack) = loaded.pack() else {
+        nvd13_log(0x30, 2, 0, 0, 0);
+        return None;
+    };
+    let Some(record) = pack.descriptor(NVD13_NETLIST_GM107) else {
+        nvd13_log(0x30, 3, pack.len(), 0, 0);
+        return None;
+    };
+    let bytes = record.header.decoded_size as usize;
+    if bytes == 0 || bytes > NVD13_NETLIST_BYTES {
+        nvd13_log(0x30, 4, bytes as u32, 0, 0);
+        return None;
+    }
+    let Some(netlist) = nvdec_bringup::Storage::zeroed(NVD13_NETLIST_BYTES) else {
+        nvd13_log(0x30, 5, 0, 0, 0);
+        return None;
+    };
+    let Some(workspace) =
+        nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
+            .filter(|storage| storage.aligned_for::<firmware_unpack::Workspace>())
+    else {
+        nvd13_log(0x30, 6, 0, 0, 0);
+        return None;
+    };
+    // Both allocations are exclusively owned here; zeroed storage is a valid Workspace.
+    let (output, work) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(netlist.pointer.cast::<u8>().as_ptr(), bytes),
+            &mut *workspace.pointer.cast::<firmware_unpack::Workspace>().as_ptr(),
+        )
+    };
+    let unpacked = firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        work,
+        firmware_unpack::Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    );
+    if unpacked.is_err() {
+        nvd13_log(0x30, 7, bytes as u32, record.stored.len() as u32, 0);
+        return None;
+    }
+    let output: &[u8] = output;
+    let Ok(parsed) = gr_netlist::Netlist::parse(
+        output,
+        gr_netlist::Limits {
+            max_bytes: bytes,
+            max_regions: 4096,
+        },
+    ) else {
+        nvd13_log(0x30, 8, bytes as u32, 0, 0);
+        return None;
+    };
+    let base = output.as_ptr() as usize;
+    let mut regions = [(0usize, 0usize); 4];
+    let mut id = 0usize;
+    while id < 4 {
+        let Some(region) = parsed.get(id as u32) else {
+            nvd13_log(0x30, 9, id as u32, 0, 0);
+            return None;
+        };
+        regions[id] = (region.bytes.as_ptr() as usize - base, region.bytes.len());
+        id += 1;
+    }
+    // NVD-20: regions 4-7 (sw_bundle_init, sw_ctx, sw_nonctx, sw_method_init); 4, 5 and 7 go to the engine for R3
+    let mut lists = [(0usize, 0usize); 4];
+    for (k, list) in lists.iter_mut().enumerate() {
+        if let Some(region) = parsed.get(4 + k as u32) {
+            *list = (region.bytes.as_ptr() as usize - base, region.bytes.len());
+        }
+    }
+    nvd13_log(
+        0x53,
+        lists[0].1 as u32,
+        lists[1].1 as u32,
+        lists[2].1 as u32,
+        lists[3].1 as u32,
+    );
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let dst = unsafe { &mut *core::ptr::addr_of_mut!(crate::rmapi_engine::NVD20_LISTS) };
+        dst.ready = false;
+        let mut at = 0usize;
+        let mut ok = true;
+        let mut place = |k: usize| -> (usize, usize) {
+            let (o, l) = lists[k];
+            if l == 0 || at + l > crate::rmapi_engine::NVD20_LIST_BYTES || o + l > output.len() {
+                ok = false;
+                return (0, 0);
+            }
+            // byte by byte: the module gate forbids memcpy from Rust
+            for i in 0..l {
+                unsafe { core::ptr::write_volatile(dst.buf.as_mut_ptr().add(at + i), output[o + i]) };
+            }
+            let r = (at, l);
+            at += l;
+            r
+        };
+        let (b, c, m) = (place(0), place(1), place(3));
+        dst.bundle = b;
+        dst.ctx = c;
+        dst.method = m;
+        dst.ready = ok;
+        nvd13_log(0x53, 0xffff_ffff, at as u32, u32::from(ok), 0);
+    }
+    nvd13_log(
+        0x30,
+        0,
+        bytes as u32,
+        (regions[0].1 as u32) | ((regions[1].1 as u32) << 16),
+        (regions[2].1 as u32) | ((regions[3].1 as u32) << 16),
+    );
+    drop(workspace);
+    Some(Nvd13Images {
+        netlist,
+        bytes,
+        regions,
+        lists,
+    })
+}
+
+/// nouveau `nvkm_falcon_v1_load_dmem`, port 0: DMEMC = start | AINCW, then DMEMD per word; a
+/// trailing partial word is zero-filled.
+#[inline(never)]
+fn nvd13_load_dmem(guard: &mut LockedGpuRegisters, base: u32, data: &[u8]) -> Result<(), i32> {
+    guard.write(base + 0x1c0, 1 << 24)?;
+    let words = data.len().div_ceil(4);
+    let mut i = 0usize;
+    while i < words {
+        guard.write(base + 0x1c4, nvd13_word(data, i))?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// nouveau `nvkm_falcon_v1_load_imem`, port 0, non-secure: IMEMC = start | AINCW, a new tag
+/// (IMEMT) every 64 words (256 bytes), the code padded with zero words to a 64-word boundary.
+/// Returns the number of tags written.
+#[inline(never)]
+fn nvd13_load_imem(guard: &mut LockedGpuRegisters, base: u32, data: &[u8]) -> Result<u32, i32> {
+    guard.write(base + 0x180, 1 << 24)?;
+    let words = data.len().div_ceil(4);
+    let mut tag = 0u32;
+    let mut i = 0usize;
+    while i < words || (i & 0x3f) != 0 {
+        if (i & 0x3f) == 0 {
+            guard.write(base + 0x188, tag)?;
+            tag += 1;
+        }
+        guard.write(base + 0x184, nvd13_word(data, i))?;
+        i += 1;
+    }
+    Ok(tag)
+}
+
+/// Little-endian word `index` of `data`; bytes past the end read as zero.
+fn nvd13_word(data: &[u8], index: usize) -> u32 {
+    let mut value = 0u32;
+    let mut k = 0usize;
+    while k < 4 {
+        if let Some(&byte) = data.get(4 * index + k) {
+            value |= u32::from(byte) << (8 * k);
+        }
+        k += 1;
+    }
+    value
+}
+
+/// Reads back the first 16 words with auto-increment on read (bit 25) through `ctl`/`port`.
+/// Returns mismatches | words compared << 8.
+#[inline(never)]
+fn nvd13_check(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    ctl: u32,
+    port: u32,
+    data: &[u8],
+) -> Result<u32, i32> {
+    guard.write(base + ctl, 1 << 25)?;
+    let mut bad = 0u32;
+    let mut i = 0usize;
+    while i < 16 && 4 * i < data.len() {
+        if guard.read(base + port)? != nvd13_word(data, i) {
+            bad += 1;
+        }
+        i += 1;
+    }
+    Ok(bad | ((i as u32) << 8))
+}
+
+/// nouveau `nvkm_falcon_v1_start`: STARTCPU through CPUCTL_ALIAS (0x130) when ALIAS_EN (bit 6)
+/// is set, else through CPUCTL. Returns CPUCTL as read before the start.
+#[inline(never)]
+fn nvd13_start(guard: &mut LockedGpuRegisters, base: u32) -> Result<u32, i32> {
+    let cpuctl = guard.read(base + 0x100)?;
+    if cpuctl & (1 << 6) != 0 {
+        guard.write(base + 0x130, 2)?;
+    } else {
+        guard.write(base + 0x100, 2)?;
+    }
+    Ok(cpuctl)
+}
+
+/// nouveau `gf100_gr_fecs_discover_*`: ctxsw mailbox 0 = 0, method data 0, push `method`, poll
+/// mailbox 0 (`0x409800`) for a non-zero answer, up to 2 s. Returns (answer or 0, microseconds).
+#[inline(never)]
+fn nvd13_fecs_query(guard: &mut LockedGpuRegisters, method: u32) -> Result<(u32, u32), i32> {
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9500, 0)?;
+    guard.write(0x40_9504, method)?;
+    let mut waited = 0u32;
+    loop {
+        let value = guard.read(0x40_9800)?;
+        if value != 0 || waited >= 2_000_000 {
+            return Ok((value, waited));
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+        waited += 10;
+    }
+}
+
+/// Polls FECS and GPCCS DMACTL until IMEM/DMEM scrubbing (bits 1-2) clears, up to 2 s.
+/// Returns (FECS DMACTL, GPCCS DMACTL, microseconds).
+#[inline(never)]
+fn nvd13_wait_scrub(guard: &mut LockedGpuRegisters) -> Result<(u32, u32, u32), i32> {
+    let mut waited = 0u32;
+    loop {
+        let fecs = guard.read(NVD13_FECS + 0x10c)?;
+        let gpccs = guard.read(NVD13_GPCCS + 0x10c)?;
+        if (fecs | gpccs) & 6 == 0 || waited >= 2_000_000 {
+            return Ok((fecs, gpccs, waited));
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+        waited += 10;
+    }
+}
+
+/// Polls FECS ctxsw mailbox 0 (`0x409800`) for bit 0 (ctxsw ready), up to 2 s.
+/// Returns (mailbox 0, microseconds).
+#[inline(never)]
+fn nvd13_wait_ready(guard: &mut LockedGpuRegisters) -> Result<(u32, u32), i32> {
+    let mut waited = 0u32;
+    loop {
+        let value = guard.read(0x40_9800)?;
+        if value & 1 != 0 || waited >= 2_000_000 {
+            return Ok((value, waited));
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+        waited += 10;
+    }
+}
+
+#[inline(never)]
+fn nvd13_boot(guard: &mut LockedGpuRegisters, images: &Nvd13Images) -> Option<u32> {
+    match nvd13_boot_inner(guard, images) {
+        Ok(size) => size,
+        Err(errno) => {
+            nvd13_log(0x3f, errno as u32, 0, 0, 0);
+            None
+        }
+    }
+}
+
+#[inline(never)]
+fn nvd13_boot_inner(guard: &mut LockedGpuRegisters, images: &Nvd13Images) -> Result<Option<u32>, i32> {
+    let (f, g) = (NVD13_FECS, NVD13_GPCCS);
+    // Before: PMC_ENABLE, both CPUCTLs, ctxsw mailbox 0; both HWCFGs, GR status, PFIFO GR engine status.
+    let pmc = guard.read(0x200)?;
+    let (a, b, c) = (guard.read(f + 0x100)?, guard.read(g + 0x100)?, guard.read(0x40_9800)?);
+    nvd13_log(0x31, pmc, a, b, c);
+    let (a, b, c, d) = (
+        guard.read(f + 0x108)?,
+        guard.read(g + 0x108)?,
+        guard.read(0x40_0700)?,
+        guard.read(0x2640)?,
+    );
+    nvd13_log(0x32, a, b, c, d);
+    // GR reset through NV_PMC_ENABLE bit 12 (nouveau gf100_gr_reset: MC disable, then enable).
+    guard.write(0x200, pmc & !0x1000)?;
+    let off = guard.read(0x200)?;
+    guard.write(0x200, off | 0x1000)?;
+    let on = guard.read(0x200)?;
+    let (fd, gd, waited) = nvd13_wait_scrub(guard)?;
+    nvd13_log(0x33, off, on, (fd & 0xffff) | (gd << 16), waited);
+    let (a, b, c, d) = (
+        guard.read(f + 0x100)?,
+        guard.read(g + 0x100)?,
+        guard.read(0x40_9800)?,
+        guard.read(0x40_0700)?,
+    );
+    nvd13_log(0x34, a, b, c, d);
+    // NVD-20 (R2): graphics non-context init before the falcons load (nouveau gf100_gr_init, then ctxctl).
+    #[cfg(not(nv_rs_edu_guest))]
+    nvd20_r2(guard, images);
+    // Load FECS data then code, GPCCS data then code (nouveau gf100_gr_init_fw).
+    nvd13_load_dmem(guard, f, images.region(0))?;
+    let fecs_tags = nvd13_load_imem(guard, f, images.region(1))?;
+    nvd13_load_dmem(guard, g, images.region(2))?;
+    let gpccs_tags = nvd13_load_imem(guard, g, images.region(3))?;
+    let c0 = nvd13_check(guard, f, 0x1c0, 0x1c4, images.region(0))?;
+    let c1 = nvd13_check(guard, f, 0x180, 0x184, images.region(1))?;
+    let c2 = nvd13_check(guard, g, 0x1c0, 0x1c4, images.region(2))?;
+    let c3 = nvd13_check(guard, g, 0x180, 0x184, images.region(3))?;
+    nvd13_log(0x35, fecs_tags | (gpccs_tags << 16), c0 | (c1 << 16), c2 | (c3 << 16), 0);
+    // Start GPCCS then FECS, then wait for ctxsw ready (nouveau gf100_gr_init_ctxctl_ext).
+    guard.write(0x40_9800, 0)?;
+    guard.write(g + 0x10c, 0)?;
+    guard.write(f + 0x10c, 0)?;
+    let gc = nvd13_start(guard, g)?;
+    let fc = nvd13_start(guard, f)?;
+    let (mb0, waited) = nvd13_wait_ready(guard)?;
+    let mb1 = guard.read(0x40_9804)?;
+    nvd13_log(0x36, mb0, waited, (fc & 0xffff) | (gc << 16), mb1);
+    let (a, b, c, d) = (
+        guard.read(f + 0x100)?,
+        guard.read(g + 0x100)?,
+        guard.read(f + 0x008)?,
+        guard.read(g + 0x008)?,
+    );
+    nvd13_log(0x37, a, b, c, d);
+    if mb0 & 1 == 0 {
+        return Ok(None);
+    }
+    // Watchdog (nouveau gf100_gr_fecs_set_watchdog_timeout: no wait), then the three size queries.
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9500, 0x7fff_ffff)?;
+    guard.write(0x40_9504, 0x21)?;
+    let (image, t0) = nvd13_fecs_query(guard, 0x10)?;
+    let (zcull, t1) = nvd13_fecs_query(guard, 0x16)?;
+    let (pm, t2) = nvd13_fecs_query(guard, 0x25)?;
+    nvd13_log(0x38, image, zcull, pm, t0.max(t1).max(t2));
+    let (a, b, c, d) = (
+        guard.read(f + 0x100)?,
+        guard.read(g + 0x100)?,
+        guard.read(0x40_0700)?,
+        guard.read(0x2640)?,
+    );
+    nvd13_log(0x39, a, b, c, d);
+    Ok(Some(image))
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2412,6 +2866,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+    // NVD-13 (local experiment, R1): GM107's FECS/GPCCS images from the netlist, decoded here in
+    // sleepable context.
+    let nvd13_images = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+        nvd13_prepare(&legacy_fw)
+    } else {
+        None
+    };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -2606,6 +3067,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
+        // NVD-13 (local experiment, R1): on GM107, reset GR, load FECS/GPCCS from the netlist
+        // non-secure and start them, then take the main image size from FECS ctxsw mailbox 0
+        // (0x409800). Master's step 4 below (mailbox 0x409040, method 4) is skipped there.
+        if let Some(images) = nvd13_images.as_ref() {
+            let size = nvd13_boot(&mut guard, images).unwrap_or(0);
+            let main_ctx_size =
+                if size >= 0x1000 && size != u32::MAX && (size & 0xffff_0000) != 0xbadf_0000 {
+                    u64::from(size)
+                } else {
+                    0x18_0000
+                };
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+            }
+            return Ok(main_ctx_size);
+        }
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
         let fecs_ops =
             pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);

@@ -594,6 +594,7 @@ const DIRECTORY: PageDir = PageDir {
     address: 0x7_fdf6_4000,
     entries: 4,
     sysmem: false,
+    v1: false,
 };
 
 /// A node with one attached V100 and one client that holds what libcuda holds before its

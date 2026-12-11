@@ -97,6 +97,11 @@ LEGACY_FAMILY_BUNDLES = {
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
+# NVD-13 (local): descriptors added to a legacy pack directly. 0x1147e08 is GM107's GR netlist
+# (FECS/GPCCS images and init lists), returned by _nv032796rm, wired for hal index 0x18.
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x1147e08,),
+}
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,6 +337,11 @@ def main(argv=None) -> int:
                 if desc_addr in fam_seen:
                     continue
                 rec = descriptor(desc_addr, bundle, word(entry))
+                fam_records.append(rec)
+                fam_seen[desc_addr] = rec
+        for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            if desc_addr not in fam_seen:
+                rec = descriptor(desc_addr)
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
         blob = pack_container(fam_records)

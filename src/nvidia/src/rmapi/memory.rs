@@ -103,6 +103,14 @@ const VIRTUAL_ONLY: u32 =
 pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_64K: u64 = 0x1_0000;
 pub const PAGE_2M: u64 = 0x20_0000;
+
+/// NVD-22 (local experiment): the big page size of an active Maxwell GPU (memmgrDeterminePageSize_GM107: no 2 MiB
+/// pages); 0 keeps GV100's rules. Set at Maxwell activation.
+pub static MAXWELL_BIG_PAGE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn maxwell_big_page() -> u64 {
+    MAXWELL_BIG_PAGE.load(core::sync::atomic::Ordering::Relaxed)
+}
 const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
@@ -250,6 +258,23 @@ pub enum Space {
 /// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
 pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
     let _ = format;
+    let big = maxwell_big_page();
+    if big != 0 {
+        // NVD-22: Maxwell, as stock answers it (attr PAGE_SIZE BIG, no HUGE)
+        let page = match *attr >> 23 & 3 {
+            1 => PAGE_4K,
+            2 | 3 => big,
+            _ => match space {
+                Space::System => PAGE_4K,
+                _ => big,
+            },
+        };
+        let field = if page == PAGE_4K { 1 } else { 2 };
+        *attr = *attr & !(3 << 23) | field << 23;
+        *attr2 &= !(3 << 20);
+        let _ = size;
+        return page;
+    }
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
         2 => PAGE_64K,
@@ -279,8 +304,10 @@ pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &m
 /// and returns the alignment of the request (`requested` is 0x1000 unless the request has
 /// one of the two alignment flags). Compression is not modelled (COMPR is NONE here).
 pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Result<u64, NvStatus> {
+    let big = maxwell_big_page();
     let page = match attr >> 23 & 3 {
         1 => PAGE_4K,
+        2 if big != 0 => big,
         2 => PAGE_64K,
         3 => PAGE_2M,
         _ => return Err(status::INVALID_ARGUMENT),
@@ -1775,10 +1802,13 @@ fn virtual_request(
         }
     }
     // gvaspaceApplyDefaultAlignment: the largest page the range may be mapped with.
+    let big = maxwell_big_page();
     let largest = match request_page {
         1 => PAGE_4K,
+        2 | 3 if big != 0 => big,
         2 => PAGE_64K,
         3 => PAGE_2M,
+        _ if big != 0 => big,
         _ if page == PAGE_2M => PAGE_2M,
         _ => PAGE_64K,
     };

@@ -44,6 +44,9 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
     return i;
 }
 
+#ifndef NV_RS_PCI_HOST_FIXTURE
+#include "clock_adapter.h"
+#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
@@ -1755,7 +1758,17 @@ int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 }
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    return nv_rs_pci_access(p, offset, &value, true);
+    int error = nv_rs_pci_access(p, offset, &value, true);
+
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    /* Record reset-control writes and the suspect W1C on the 750 Ti fixture. */
+    if (!error && p->pdev->vendor == 0x10de && p->pdev->device == 0x1380 &&
+        (offset == 0x200 || offset == 0x404170 || offset == 0x409614 ||
+         (offset == 0x40108 && (value & BIT(24)))))
+        pr_info("nvidia_rs: gm107_lifecycle_write ns=%llu reg=0x%llx value=0x%x\n",
+                nv_rs_clock_monotonic_ns(), offset, value);
+#endif
+    return error;
 }
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {

@@ -61,6 +61,32 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev, void *cpu, uint64_t dma, bool coh
     (void)coherent;
     nv_rs_uvm_free_pt_page(cpu);
 }
+int nv_rs_uvm_alloc_pt_bytes_for_dev(void *dev, u32 bytes, uint64_t *dma, void **cpu)
+{
+    if (!dma || !cpu || bytes == 0 || (bytes & 4095))
+        return -EINVAL;
+    *cpu = calloc(1, bytes);
+    *dma = (uintptr_t)*cpu;
+    (void)dev;
+    return *cpu ? 0 : -ENOMEM;
+}
+void nv_rs_uvm_free_pt_bytes_for_dev(void *dev, u32 bytes, void *cpu, uint64_t dma)
+{
+    (void)dev;
+    (void)bytes;
+    (void)dma;
+    free(cpu);
+}
+void nv_rs_uvm_write64_sized(void *cpu, u32 bytes, u32 offset, u64 val)
+{
+    if (!cpu || bytes < sizeof(val) || offset > bytes - sizeof(val))
+        abort();
+    *(u64 *)((unsigned char *)cpu + offset) = val;
+}
+void nv_rs_nvd9_log(u32, u32, u32, u32, u32) {}
+void nv_rs_gm107_pbdma_snapshot(const char *, u32, u32, u32, u32, u32, u32, u32, u32) {}
+void nv_rs_gm107_pbdma_unit(const char *, u32, u32, u32, u32, u32, u32) {}
+void nv_rs_gm107_lifecycle(const char *, u64, u64, const u32 *) {}
 void *nv_rs_rmapi_kvzalloc(size_t bytes) { return calloc(1, bytes); }
 void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 

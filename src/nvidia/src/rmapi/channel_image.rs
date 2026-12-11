@@ -66,11 +66,16 @@ impl PdbWords {
     /// system memory is taken as coherent and volatile (the original derives both from
     /// the descriptor; only the video memory case was observed).
     pub fn new(directory: &PageDir, fault_replay: bool) -> Self {
-        let mut lo = (directory.address as u32 & !0xfff) | PDB_VER2 | PDB_BIG_PAGE_64K;
+        // NVD-18: GM107's NV_RAMIN_PAGE_DIR_BASE holds target, VOL and the address only (gm107/dev_ram.h)
+        let mut lo = if directory.v1 {
+            directory.address as u32 & !0xfff
+        } else {
+            (directory.address as u32 & !0xfff) | PDB_VER2 | PDB_BIG_PAGE_64K
+        };
         if directory.sysmem {
             lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
         }
-        if fault_replay {
+        if fault_replay && !directory.v1 {
             lo |= PDB_FAULT_REPLAY_TEX | PDB_FAULT_REPLAY_GCC;
         }
         Self {

@@ -402,6 +402,7 @@ fn replay(path: &str, tally: &mut Tally) {
                                 address: 0x7_fdf6_4000,
                                 entries: 4,
                                 sysmem: false,
+                                v1: false,
                             }),
                         );
                     }
