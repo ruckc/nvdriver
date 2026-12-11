@@ -111,13 +111,13 @@ pub struct KernelGpu {
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
-    // GM107 graphics clock entry state that a session could not restore (failed restore or
-    // unreachable device), with the PCI suspend/reset generation of that session. The next
-    // session of this owner restores it before anything else if the generation is unchanged,
-    // and discards it otherwise. Memory only, per probed device: it is freed with this
-    // storage at device removal and module unload, and is lost on surprise removal and on
-    // host power loss or panic.
-    retained_gm107_p0: Cell<Option<nv_rs_core::gpu::gm107_p0_attach::Retained>>,
+    // A GM107 boost session of this device ended without a confirmed restore (failed restore
+    // or unreachable device). No saved state is kept: the next bring-up must pass the
+    // read-only entry-state check before any engine stage, and only that check clears this.
+    // Memory only, per probed device: it is lost when this storage is freed (device removal,
+    // module unload), on surprise removal and on host power loss or panic. Losing it does not
+    // restore or verify the hardware.
+    gm107_p0_unconfirmed: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -611,20 +611,15 @@ impl GpuLease {
             }
         }
     }
-    /// Takes the GM107 entry state an earlier session left unrestored. Only the thread that
-    /// runs the device's session calls this pair; sessions of one owner never overlap (the
-    /// runtime lock and the device-open gate serialize them).
-    pub(crate) fn take_retained_gm107_p0(
-        &self,
-    ) -> Option<nv_rs_core::gpu::gm107_p0_attach::Retained> {
-        unsafe { (*self.raw.as_ptr()).retained_gm107_p0.take() }
+    /// Whether a GM107 boost session of this device ended without a confirmed restore and no
+    /// bring-up has verified the entry state since. Only the thread that runs the device's
+    /// bring-up reads or writes this; bring-ups of one owner never overlap (the runtime lock
+    /// and the device-open gate serialize them).
+    pub(crate) fn gm107_p0_unconfirmed(&self) -> bool {
+        unsafe { (*self.raw.as_ptr()).gm107_p0_unconfirmed.get() }
     }
-    /// Keeps (`Some`) or clears (`None`) the GM107 entry state when a session ends.
-    pub(crate) fn retain_gm107_p0(
-        &self,
-        saved: Option<nv_rs_core::gpu::gm107_p0_attach::Retained>,
-    ) {
-        unsafe { (*self.raw.as_ptr()).retained_gm107_p0.set(saved) }
+    pub(crate) fn set_gm107_p0_unconfirmed(&self, unconfirmed: bool) {
+        unsafe { (*self.raw.as_ptr()).gm107_p0_unconfirmed.set(unconfirmed) }
     }
     /// # Safety
     /// storage is pinned until its installed cleanup callback destroys it.
@@ -1222,7 +1217,7 @@ impl KernelGpu {
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
-                retained_gm107_p0: Cell::new(None),
+                gm107_p0_unconfirmed: Cell::new(false),
             })
         }
     }
@@ -1374,8 +1369,8 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
                 self.retained_gv100_idle_pcie_gen,
-                ptr::addr_of_mut!((*storage).retained_gm107_p0),
-                self.retained_gm107_p0,
+                ptr::addr_of_mut!((*storage).gm107_p0_unconfirmed),
+                self.gm107_p0_unconfirmed,
             );
         }
     }

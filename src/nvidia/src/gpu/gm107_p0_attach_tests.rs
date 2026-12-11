@@ -1,17 +1,12 @@
 // Session attachment (`gm107_p0_attach`), on the register mock of the transition tests.
 
 use super::*;
-use crate::gpu::gm107_p0_attach::{
-    cause_words, resolve, resolve_without_access, Attachment, Retained, State,
-};
+use crate::gpu::gm107_p0_attach::{cause_words, verify_unconfirmed, Attachment, State};
 
 const DEVICE: u16 = 0x1380;
 const SUBSYSTEM: u32 = 0x3751_3842;
-/// The device epoch of a test's sessions unless it says otherwise.
-const EPOCH: u64 = 7;
-
 fn started(io: &mut Io) -> Attachment {
-    let mut attachment = Attachment::new(true, EPOCH);
+    let mut attachment = Attachment::new(true);
     attachment.start(io, DEVICE, SUBSYSTEM, |_| {});
     attachment
 }
@@ -29,7 +24,7 @@ fn boosted_session() -> (Io, Attachment) {
 #[test]
 fn off_by_default_never_touches_a_register() {
     let mut io = Io::default();
-    let mut attachment = Attachment::new(false, EPOCH);
+    let mut attachment = Attachment::new(false);
     assert!(!attachment.wants_start());
     assert_eq!(
         attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
@@ -46,7 +41,7 @@ fn off_by_default_never_touches_a_register() {
 fn another_board_is_refused_by_the_library_without_register_access() {
     for (device, subsystem) in [(0x1380, 0x3751_1043), (0x13bc, SUBSYSTEM), (0x1b06, 0)] {
         let mut io = Io::default();
-        let mut attachment = Attachment::new(true, EPOCH);
+        let mut attachment = Attachment::new(true);
         assert_eq!(
             attachment.start(&mut io, device, subsystem, |_| {}),
             State::Refused
@@ -105,100 +100,19 @@ fn the_restore_runs_exactly_once() {
     );
     assert!(io.events.is_empty());
     // A confirmed restore clears the saved state.
-    assert!(attachment.take_saved().is_none());
+    assert!(!attachment.ends_unconfirmed());
 }
 
-/// A boosted session whose restore failed at `MUX`: the mock with the fault removed and the
-/// state the device keeps for its next session.
-fn failed_session() -> (Io, Option<Retained>) {
+/// A boosted session whose restore failed at `MUX`: the device as that session left it, with
+/// the write fault removed. The session ends unconfirmed and its saved state is dropped.
+fn failed_session() -> Io {
     let (mut io, mut attachment) = boosted_session();
     io.drop_write = Some((MUX, 1));
     assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
+    assert!(attachment.ends_unconfirmed());
     io.drop_write = None;
     io.events.clear();
-    let retained = attachment.take_saved();
-    assert!(retained.is_some());
-    (io, retained)
-}
-
-/// Session start as the kernel glue runs it: the outstanding restore, then the boost.
-fn next_session(io: &mut Io, enabled: bool, retained: Option<Retained>) -> Attachment {
-    let mut attachment = Attachment::with_retained(enabled, retained, EPOCH);
-    if attachment.restore_due() {
-        attachment.stop(io, |_| {});
-    }
-    attachment.start(io, DEVICE, SUBSYSTEM, |_| {});
-    attachment
-}
-
-#[test]
-fn the_next_session_restores_first_and_then_boosts() {
-    let (mut io, retained) = failed_session();
-    let mut attachment = next_session(&mut io, true, retained);
-    assert_eq!(attachment.state(), State::Boosted);
-    let all = writes(&io);
-    let restored = all
-        .iter()
-        .position(|&write| write == (PWM_DUTY, PWM_PENDING | BOOT_DUTY))
-        .unwrap();
-    let boosted = all
-        .iter()
-        .position(|&write| write == (PWM_DUTY, PWM_PENDING | BOOST_DUTY))
-        .unwrap();
-    assert!(restored < boosted);
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
-    assert_fallback(&io);
-    assert!(attachment.take_saved().is_none());
-}
-
-#[test]
-fn the_next_session_restores_even_with_the_boost_off() {
-    let (mut io, retained) = failed_session();
-    let mut attachment = next_session(&mut io, false, retained);
-    assert_eq!(attachment.state(), State::Restored);
-    assert!(!attachment.state().is_failure());
-    assert_fallback(&io);
-    assert!(attachment.take_saved().is_none());
-    io.events.clear();
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
-    assert!(io.events.is_empty());
-}
-
-#[test]
-fn a_failed_retry_refuses_the_session_and_keeps_the_state() {
-    let (mut io, retained) = failed_session();
-    io.drop_write = Some((MUX, 1));
-    let mut attachment = next_session(&mut io, true, retained);
-    assert_eq!(attachment.state(), State::RestoreFailed);
-    assert!(attachment.state().is_failure());
-    // No boost was written, and the teardown of the refused session does not try again.
-    assert!(!writes(&io).contains(&(PWM_DUTY, PWM_PENDING | BOOST_DUTY)));
-    io.events.clear();
-    assert!(!attachment.restore_due());
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
-    assert!(io.events.is_empty());
-
-    // The state survives for a third session, which restores and clears it.
-    io.drop_write = None;
-    let mut attachment = next_session(&mut io, false, attachment.take_saved());
-    assert_eq!(attachment.state(), State::Restored);
-    assert_fallback(&io);
-    assert!(attachment.take_saved().is_none());
-}
-
-#[test]
-fn a_lost_device_at_the_next_start_keeps_the_state_without_register_access() {
-    let (mut io, retained) = failed_session();
-    let mut attachment = Attachment::with_retained(true, retained, EPOCH);
-    assert_eq!(attachment.no_access(), State::Lost);
-    assert!(attachment.state().is_failure());
-    assert_eq!(
-        attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
-        State::Lost
-    );
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Lost);
-    assert!(io.events.is_empty());
-    assert!(attachment.take_saved().is_some());
+    io
 }
 
 #[test]
@@ -226,7 +140,7 @@ fn a_failed_restore_is_recorded_and_not_repeated() {
     assert_eq!(attachment.no_access(), State::RestoreFailed);
     assert!(io.events.is_empty());
     // The saved state is kept for the device's next session.
-    assert!(attachment.take_saved().is_some());
+    assert!(attachment.ends_unconfirmed());
 }
 
 #[test]
@@ -237,10 +151,10 @@ fn a_lost_device_gets_no_register_access() {
     assert!(!attachment.restore_due());
     assert_eq!(attachment.stop(&mut io, |_| {}), State::Lost);
     assert!(io.events.is_empty());
-    assert!(attachment.take_saved().is_some());
+    assert!(attachment.ends_unconfirmed());
 
     // Before the boost: nothing is started later either.
-    let mut attachment = Attachment::new(true, EPOCH);
+    let mut attachment = Attachment::new(true);
     assert_eq!(attachment.no_access(), State::Refused);
     assert_eq!(
         attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
@@ -300,203 +214,92 @@ fn a_register_access_error_reports_its_status() {
     );
 }
 
-// The kept state is restoration data only within the epoch that produced it.
+// A session that ends without a confirmed restore leaves only a fact for the device. The next
+// bring-up owes the read-only check; no later session writes the old entry state.
 
 #[test]
-fn a_kept_state_carries_the_epoch_of_its_session() {
-    let (_, retained) = failed_session();
-    assert_eq!(retained.unwrap().epoch, EPOCH);
-}
-
-/// The first session of a later epoch as the kernel glue runs it: no restore is due, the
-/// verification is, then the boost.
-fn session_after_epoch_change(
-    io: &mut Io,
-    enabled: bool,
-    retained: Option<Retained>,
-) -> Attachment {
-    let mut attachment = Attachment::with_retained(enabled, retained, EPOCH + 1);
-    assert!(!attachment.restore_due());
-    assert!(attachment.verification_due());
-    assert!(!attachment.wants_start());
-    attachment.verify(io, DEVICE, SUBSYSTEM);
-    attachment.start(io, DEVICE, SUBSYSTEM, |_| {});
-    attachment
+fn a_confirmed_restore_ends_the_session_confirmed() {
+    let (mut io, mut attachment) = boosted_session();
+    assert!(attachment.ends_unconfirmed());
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+    assert!(!attachment.ends_unconfirmed());
 }
 
 #[test]
-fn a_stale_state_is_never_written_and_a_verified_entry_state_drops_it() {
-    // The device was reset and presents the admitted entry state.
-    let (_, retained) = failed_session();
-    let mut io = Io::default();
-    let mut attachment = session_after_epoch_change(&mut io, false, retained);
-    assert_eq!(attachment.state(), State::Invalidated);
-    assert!(!attachment.state().is_failure());
-    assert!(writes(&io).is_empty());
-    assert!(attachment.take_saved().is_none());
-    // A restore is never reported for it.
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Invalidated);
-    assert!(writes(&io).is_empty());
-}
-
-#[test]
-fn a_changed_epoch_without_a_reset_is_not_treated_as_recovered() {
-    // A revocation was cleared and the device is still as the failed restore left it: the
-    // epoch changed, the clocks did not. Nothing is written, the session is a failure, and
-    // the record survives under its old epoch for every later session.
-    for enabled in [false, true] {
-        let (mut io, retained) = failed_session();
-        let mut attachment = session_after_epoch_change(&mut io, enabled, retained);
-        assert_eq!(attachment.state(), State::Unverified);
-        assert!(attachment.state().is_failure());
-        assert_eq!(cause_words(attachment.cause())[0], 3);
-        assert!(writes(&io).is_empty());
-        assert!(!attachment.verification_due());
-        assert_eq!(attachment.stop(&mut io, |_| {}), State::Unverified);
-        let kept = attachment.take_saved().unwrap();
-        assert_eq!(kept.epoch, EPOCH);
-
-        // A later session, even in the old epoch's successor again, still owes the check and
-        // still writes nothing.
-        let mut attachment = session_after_epoch_change(&mut io, enabled, Some(kept));
-        assert_eq!(attachment.state(), State::Unverified);
-        assert!(writes(&io).is_empty());
-        assert_eq!(attachment.take_saved().unwrap().epoch, EPOCH);
-    }
-}
-
-#[test]
-fn an_unreachable_device_leaves_a_stale_state_unverified() {
-    let (mut io, retained) = failed_session();
-    let mut attachment = Attachment::with_retained(true, retained, EPOCH + 1);
-    assert_eq!(attachment.no_access(), State::Unverified);
-    assert!(attachment.state().is_failure());
-    assert_eq!(
-        attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
-        State::Unverified
-    );
-    assert!(io.events.is_empty());
-    assert_eq!(attachment.take_saved().unwrap().epoch, EPOCH);
-}
-
-#[test]
-fn after_a_verified_reset_a_boost_is_saved_under_the_new_epoch() {
-    let (_, retained) = failed_session();
-    let mut io = Io::default();
-    let mut attachment = session_after_epoch_change(&mut io, true, retained);
-    assert_eq!(attachment.state(), State::Boosted);
-    io.drop_write = Some((MUX, 1));
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
-    assert_eq!(attachment.take_saved().unwrap().epoch, EPOCH + 1);
-}
-
-#[test]
-fn access_refused_during_a_restore_keeps_the_state_for_the_same_epoch() {
+fn access_refused_during_a_restore_ends_the_session_unconfirmed() {
     // The register backend starts to refuse (suspend revocation) after the first restore
-    // write: a failed restore, never a confirmed one, and the state is kept.
+    // write: a failed restore, never a confirmed one.
     let (mut io, mut attachment) = boosted_session();
     io.fail_after_write = Some(io.write_count + 1);
     assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
     assert!(attachment.state().is_failure());
     assert_eq!(cause_words(attachment.cause())[0], 2);
-    assert_eq!(attachment.take_saved().unwrap().epoch, EPOCH);
+    assert!(attachment.ends_unconfirmed());
 }
 
 #[test]
-fn a_session_that_may_not_boost_restores_and_never_boosts() {
-    // A direct diagnostic open (or the parameter off): `enabled` is false. It still owes the
-    // restore of a kept state of this epoch, and it never starts a boost.
-    let (mut io, retained) = failed_session();
-    let mut attachment = Attachment::with_retained(false, retained, EPOCH);
-    assert!(attachment.restore_due());
-    assert!(!attachment.wants_start());
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
-    assert!(!attachment.wants_start());
-    assert_eq!(
-        attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
-        State::Restored
-    );
-    assert!(!writes(&io).contains(&(PWM_DUTY, PWM_PENDING | BOOST_DUTY)));
-    assert_fallback(&io);
-}
+fn the_check_after_an_unconfirmed_session_only_reads() {
+    // The device still as the failed restore left it: not verified, nothing written.
+    let mut io = failed_session();
+    let (state, cause) = verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM);
+    assert_eq!(state, State::Unverified);
+    assert!(state.is_failure());
+    assert_eq!(cause_words(cause)[0], 3);
+    assert!(writes(&io).is_empty());
 
-// Order: an earlier session's state is resolved by `resolve` before the session brings up any
-// engine; the boost attachment of the session cannot hold or act on one.
+    // The same check again in a later bring-up: still not verified, still nothing written.
+    let (state, _) = verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM);
+    assert_eq!(state, State::Unverified);
+    assert!(writes(&io).is_empty());
 
-#[test]
-fn resolve_restores_a_kept_state_and_never_boosts() {
-    let (mut io, retained) = failed_session();
-    let resolution = resolve(retained.unwrap(), EPOCH, &mut io, DEVICE, SUBSYSTEM, |_| {});
-    assert_eq!(resolution.state, State::Restored);
-    assert!(resolution.kept.is_none());
-    assert!(!writes(&io).contains(&(PWM_DUTY, PWM_PENDING | BOOST_DUTY)));
-    assert_fallback(&io);
-}
-
-#[test]
-fn resolve_keeps_the_state_and_fails_when_the_restore_fails() {
-    let (mut io, retained) = failed_session();
-    io.drop_write = Some((MUX, 1));
-    let resolution = resolve(retained.unwrap(), EPOCH, &mut io, DEVICE, SUBSYSTEM, |_| {});
-    assert_eq!(resolution.state, State::RestoreFailed);
-    assert!(resolution.state.is_failure());
-    assert_eq!(resolution.kept.unwrap().epoch, EPOCH);
-}
-
-#[test]
-fn resolve_only_reads_for_a_stale_state() {
-    // Verified: dropped, nothing written.
-    let (_, retained) = failed_session();
+    // A device that presents the admitted entry state (for example after a reset): verified
+    // by read-back, nothing written, and not reported as restored.
     let mut io = Io::default();
-    let resolution = resolve(
-        retained.unwrap(),
-        EPOCH + 1,
-        &mut io,
-        DEVICE,
-        SUBSYSTEM,
-        |_| {},
-    );
-    assert_eq!(resolution.state, State::Invalidated);
-    assert!(resolution.kept.is_none() && writes(&io).is_empty());
-
-    // Not verified: kept under its own epoch, nothing written.
-    let (mut io, retained) = failed_session();
-    let resolution = resolve(
-        retained.unwrap(),
-        EPOCH + 1,
-        &mut io,
-        DEVICE,
-        SUBSYSTEM,
-        |_| {},
-    );
-    assert_eq!(resolution.state, State::Unverified);
-    assert!(resolution.state.is_failure() && writes(&io).is_empty());
-    assert_eq!(resolution.kept.unwrap().epoch, EPOCH);
+    let (state, cause) = verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM);
+    assert_eq!(state, State::Verified);
+    assert!(!state.is_failure() && cause.is_none());
+    assert_ne!(state, State::Restored);
+    assert!(writes(&io).is_empty());
 }
 
 #[test]
-fn resolve_without_access_keeps_the_state_and_fails() {
-    for (epoch, state) in [(EPOCH, State::Lost), (EPOCH + 1, State::Unverified)] {
-        let (_, retained) = failed_session();
-        let resolution = resolve_without_access(retained.unwrap(), epoch);
-        assert_eq!(resolution.state, state);
-        assert!(resolution.state.is_failure());
-        assert_eq!(resolution.kept.unwrap().epoch, EPOCH);
+fn the_check_fails_closed_on_a_register_error() {
+    let mut io = Io {
+        fail_read: Some(1),
+        ..Io::default()
+    };
+    let (state, cause) = verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM);
+    assert_eq!(state, State::Unverified);
+    assert_eq!(cause_words(cause)[0], 2);
+    assert!(writes(&io).is_empty());
+}
+
+#[test]
+fn no_later_session_writes_an_earlier_entry_state() {
+    // The boost attachment of a new session starts empty: it has no restore to run, so the
+    // entry state of the failed session cannot be written again. On the unrestored device its
+    // boost is refused by the library's admission, without a write.
+    let mut io = failed_session();
+    for enabled in [false, true] {
+        let mut attachment = Attachment::new(enabled);
+        assert!(!attachment.restore_due() && !attachment.ends_unconfirmed());
+        assert_eq!(attachment.stop(&mut io, |_| {}), State::Off);
+        let state = attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {});
+        assert_eq!(state, if enabled { State::Refused } else { State::Off });
+        assert!(writes(&io).is_empty());
     }
 }
 
 #[test]
-fn the_boost_attachment_of_a_session_holds_no_earlier_state() {
-    // `Attachment::new` takes no kept state: after `resolve`, the later boost step has
-    // nothing to restore or verify, and its first register access is the boost admission.
+fn after_a_verified_check_a_session_boosts_and_restores_as_usual() {
     let mut io = Io::default();
-    let mut attachment = Attachment::new(true, EPOCH);
-    assert!(!attachment.restore_due() && !attachment.verification_due());
-    assert_eq!(attachment.stop(&mut io, |_| {}), State::Off);
-    assert_eq!(attachment.verify(&mut io, DEVICE, SUBSYSTEM), State::Off);
-    assert!(io.events.is_empty());
     assert_eq!(
-        attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
-        State::Boosted
+        verify_unconfirmed(&mut io, DEVICE, SUBSYSTEM).0,
+        State::Verified
     );
+    let mut attachment = started(&mut io);
+    assert_eq!(attachment.state(), State::Boosted);
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+    assert_fallback(&io);
+    assert!(!attachment.ends_unconfirmed());
 }

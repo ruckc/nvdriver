@@ -6,43 +6,37 @@
 //! `boost_gm107_p0` / `restore_gm107_p0`; nothing here repeats them. The caller owns the
 //! register backend exclusively from `start` until `stop` or `no_access`.
 //!
-//! The saved entry state is given up only by a confirmed restore. After a failed restore or
-//! an unreachable device the caller takes it back with `take_saved`, keeps it for the same
-//! device and hands it to the next session's `new`. That session must call `stop` before
-//! `start`: one restore attempt, whether or not the boost is enabled now, and a failure
-//! refuses the session. Each failure ends the attempts of its session.
+//! The saved entry state lives in the session's `Attachment` and nowhere else. It is used
+//! for one restore when that session ends, while the session still owns the hardware state
+//! that produced it (`restore_gm107_p0`: "uninterrupted ownership"). It is never kept for,
+//! or written by, a later session.
 //!
-//! The kept state is restoration data only while the hardware state that produced it is still
-//! there (`restore_gm107_p0`: "uninterrupted ownership"). The caller names that span with an
-//! epoch: a number that changes whenever the device may have been reset or powered down
-//! (suspend, lost-device revocation, bus or slot reset). `new` compares the epoch kept with
-//! the state against the current one. If they differ the state is no longer restoration
-//! data: it is never written to the device and never reported as restored.
+//! When a session ends without a confirmed restore (a failed restore, or a device that could
+//! not be reached), `ends_unconfirmed` is true and the saved state is dropped. The caller
+//! records only that fact for the device. The next bring-up of the device must then pass
+//! `verify_unconfirmed` BEFORE it brings up any engine: the library's read-only entry-state
+//! admission, which writes nothing.
+//! - It passes: the clocks are confirmed not boosted (`State::Verified`). The caller clears
+//!   its record. Nothing was restored by this driver.
+//! - It fails, or the registers cannot be reached: the clock state is not known
+//!   (`State::Unverified`). The caller keeps its record and refuses the bring-up, and every
+//!   later bring-up owes the check again.
 //!
-//! A changed epoch says only that the kept state is invalid. It does not say that the device
-//! was reset: a revocation that was later cleared changes the epoch too, and the clocks may
-//! still be boosted. So the session owes a verification instead (`verify`): the library's
-//! read-only entry-state admission. If it passes, the clocks are confirmed not boosted and
-//! the stale state is dropped (`State::Invalidated`). If it fails or the registers cannot be
-//! reached, the clock state is not known (`State::Unverified`): a failure that refuses the
-//! session like a failed restore, and the stale state is kept, still under its old epoch, so
-//! that every later session owes the verification again.
+//! This is a deliberate limit on automatic recovery. The driver does not retry a failed
+//! restore in a later session: the device may have been reset or powered down in between,
+//! and a saved state must not be written to hardware it no longer describes. A device whose
+//! restore failed stays refused until it presents an admitted entry state by itself (for
+//! example after a reset that this check then confirms). Nothing here claims that the device
+//! was reset or recovered: only the read-back decides.
 //!
-//! A restore is a duty of every session that activates the engines of the device, including
-//! one that will not boost (parameter off, or a direct diagnostic open by the owner). Only
-//! `enabled` decides whether a session may start a new boost.
+//! The check is a duty of every bring-up of the device, including one that will not boost
+//! (parameter off, or a direct diagnostic open by the owner). Only `enabled` decides whether
+//! a session may start a new boost.
 //!
-//! Order within a session. The kept state of an earlier session is resolved (restored, or
-//! verified when stale) by `resolve` / `resolve_without_access` BEFORE the session brings up
-//! any engine, and an unresolved state refuses the session there. The boost of the session
-//! itself starts later, where the session is ready for clients. The two steps are separate
-//! entry points on purpose: an `Attachment` made by `new` never holds an earlier session's
-//! state, so the later step cannot restore or verify one.
-//!
-//! Limits: the kept state exists only in memory, for as long as the caller keeps it. It is
-//! lost when the device's driver state is freed (device removal, module unload), on a
-//! surprise removal, and on host power loss or panic. A session that never ends never reaches
-//! its restore.
+//! Limits: the caller's record exists only in memory. It is lost when the device's driver
+//! state is freed (device removal, module unload), on a surprise removal, and on host power
+//! loss or panic; losing the record does not restore or verify the hardware. A session that
+//! never ends never reaches its restore.
 
 use super::gm107_p0_boost::{
     boost_gm107_p0, restore_gm107_p0, verify_gm107_p0_entry, BoostError, ClockError,
@@ -69,19 +63,18 @@ pub enum State {
     Boosted = 4,
     /// The entry state was restored and verified by read-back.
     Restored = 5,
-    /// A restore failed. The clock state is not known; the saved entry state is kept.
+    /// A restore failed. The clock state is not known.
     RestoreFailed = 6,
-    /// The device could not be reached for a restore: no register was touched, the boost was
-    /// not restored by this driver and the saved entry state is kept.
+    /// The device could not be reached for a restore: no register was touched and the boost
+    /// was not restored by this driver.
     Lost = 7,
-    /// The entry state kept from an earlier session was invalid (the device may have been
-    /// reset or powered down since) and was dropped without being written. Nothing was
-    /// restored by this driver; a read-only check confirmed that the device presents an
-    /// admitted entry state, so the clocks are not boosted.
-    Invalidated = 8,
-    /// The kept entry state is invalid and the read-only check did not confirm an admitted
-    /// entry state, or could not run. Nothing was written. The clock state is not known and
-    /// the stale state is kept so that the next session checks again.
+    /// An earlier session ended without a confirmed restore, and the read-only check now
+    /// confirmed that the device presents an admitted entry state: the clocks are not
+    /// boosted. Nothing was written or restored by this driver.
+    Verified = 8,
+    /// An earlier session ended without a confirmed restore, and the read-only check did not
+    /// confirm an admitted entry state, or could not run. Nothing was written. The clock
+    /// state is not known.
     Unverified = 9,
 }
 
@@ -95,53 +88,25 @@ impl State {
     }
 }
 
-/// An entry state that is not confirmed restored, with the epoch of the hardware state that
-/// produced it.
-#[derive(Debug)]
-pub struct Retained {
-    pub saved: SavedGraphicsClock,
-    pub epoch: u64,
-}
-
 /// One session's boost: the enable decision, the saved entry state and the last outcome.
 #[derive(Debug)]
 pub struct Attachment {
     enabled: bool,
-    /// The epoch of this session: a state saved or kept here belongs to it.
-    epoch: u64,
     state: State,
     saved: Option<SavedGraphicsClock>,
-    /// A kept state from another epoch: never restoration data, only the record that a
-    /// verification is owed. It keeps its own epoch.
-    stale: Option<Retained>,
     cause: Option<ClockError>,
     /// `start` has run its boost.
     started: bool,
-    /// A restore failed or was given up in this session: no further attempt here.
+    /// A restore failed or was given up in this session: no further attempt.
     spent: bool,
 }
 
 impl Attachment {
-    /// The boost of one session, after `resolve` has cleared any earlier state. `epoch` is
-    /// the device's current epoch (see the module text).
-    pub fn new(enabled: bool, epoch: u64) -> Self {
-        Self::with_retained(enabled, None, epoch)
-    }
-
-    /// `retained` is the entry state an earlier session of the same device could not
-    /// restore, if any. A retained state from another epoch never reaches a register: it
-    /// owes `verify` instead of a restore. Only `resolve` builds this outside tests.
-    pub(crate) fn with_retained(enabled: bool, retained: Option<Retained>, epoch: u64) -> Self {
-        let (saved, stale) = match retained {
-            Some(kept) if kept.epoch == epoch => (Some(kept.saved), None),
-            other => (None, other),
-        };
+    pub const fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            epoch,
             state: State::Off,
-            saved,
-            stale,
+            saved: None,
             cause: None,
             started: false,
             spent: false,
@@ -157,42 +122,10 @@ impl Attachment {
         self.cause
     }
 
-    /// `start` would run the boost: enabled, not yet started, no restore or verification
-    /// outstanding and no failure in this session.
+    /// `start` would run the boost: enabled, not yet started, no restore outstanding and no
+    /// failure in this session.
     pub const fn wants_start(&self) -> bool {
-        self.enabled
-            && !self.started
-            && self.saved.is_none()
-            && self.stale.is_none()
-            && !self.state.is_failure()
-    }
-
-    /// `verify` would run: a kept state from another epoch is held and this session has not
-    /// failed its verification yet.
-    pub const fn verification_due(&self) -> bool {
-        self.stale.is_some() && !self.spent
-    }
-
-    /// Runs the read-only entry-state check once if `verification_due`. A pass drops the
-    /// stale state; a failure keeps it and ends the attempts of this session. Nothing is
-    /// written either way.
-    pub fn verify(&mut self, io: &mut impl RegisterIo, device_id: u16, subsystem_id: u32) -> State {
-        if !self.verification_due() {
-            return self.state;
-        }
-        match verify_gm107_p0_entry(io, device_id, subsystem_id) {
-            Ok(()) => {
-                self.stale = None;
-                self.cause = None;
-                self.state = State::Invalidated;
-            }
-            Err(cause) => {
-                self.cause = Some(cause);
-                self.spent = true;
-                self.state = State::Unverified;
-            }
-        }
-        self.state
+        self.enabled && !self.started && self.saved.is_none() && !self.state.is_failure()
     }
 
     /// `stop` would run a restore: a saved entry state is held and this session has not
@@ -201,15 +134,11 @@ impl Attachment {
         self.saved.is_some() && !self.spent
     }
 
-    /// Hands the saved entry state back to the caller when the session ends. `Some` only
-    /// while the entry state is not confirmed restored or, for a stale state, not confirmed
-    /// absent. A state saved or restorable in this session carries this session's epoch; a
-    /// stale state keeps its own, so it never becomes restoration data again.
-    pub fn take_saved(&mut self) -> Option<Retained> {
-        let epoch = self.epoch;
-        self.stale
-            .take()
-            .or_else(|| self.saved.take().map(|saved| Retained { saved, epoch }))
+    /// The session holds an entry state that is not confirmed restored. True at the end of
+    /// a session means the device needs `verify_unconfirmed` before its next bring-up; the
+    /// saved state itself is dropped with this `Attachment` and never used again.
+    pub const fn ends_unconfirmed(&self) -> bool {
+        self.saved.is_some()
     }
 
     /// Runs the boost once. Does nothing when not enabled, already started, or while a restore
@@ -278,13 +207,10 @@ impl Attachment {
     }
 
     /// The registers cannot be reached (device removed, bus lost, access revoked). A due
-    /// restore is given up for this session without any register access and its saved state
-    /// is kept; a boost that has not started will not.
+    /// restore is given up for this session without any register access; a boost that has not
+    /// started will not.
     pub fn no_access(&mut self) -> State {
-        if self.verification_due() {
-            self.spent = true;
-            self.state = State::Unverified;
-        } else if self.restore_due() {
+        if self.restore_due() {
             self.spent = true;
             self.state = State::Lost;
         } else if self.wants_start() {
@@ -295,52 +221,20 @@ impl Attachment {
     }
 }
 
-/// The outcome of resolving an earlier session's kept state.
-#[derive(Debug)]
-pub struct Resolution {
-    pub state: State,
-    pub cause: Option<ClockError>,
-    /// `Some` while the state is not resolved: keep it for the device and refuse the session.
-    pub kept: Option<Retained>,
-}
-
-impl Resolution {
-    fn of(mut attachment: Attachment) -> Self {
-        Self {
-            state: attachment.state,
-            cause: attachment.cause,
-            kept: attachment.take_saved(),
-        }
-    }
-}
-
-/// Resolves the state an earlier session of the device kept, before this session brings up
-/// any engine: one restore if the state belongs to the current epoch, the read-only check if
-/// it is stale. Never starts a boost. `kept` is `None` and the state is not a failure exactly
-/// when the session may go on.
-pub fn resolve(
-    retained: Retained,
-    epoch: u64,
+/// The read-only check a device owes before a bring-up when an earlier session ended without
+/// a confirmed restore (`ends_unconfirmed`). Writes nothing and never boosts. Returns
+/// `State::Verified` with no cause when the device presents an admitted entry state, else
+/// `State::Unverified` with the first failed read-back. A device whose registers cannot be
+/// reached is `State::Unverified` without calling this.
+pub fn verify_unconfirmed(
     io: &mut impl RegisterIo,
     device_id: u16,
     subsystem_id: u32,
-    delay_us: impl FnMut(u32),
-) -> Resolution {
-    let mut attachment = Attachment::with_retained(false, Some(retained), epoch);
-    if attachment.restore_due() {
-        attachment.stop(io, delay_us);
-    } else {
-        attachment.verify(io, device_id, subsystem_id);
+) -> (State, Option<ClockError>) {
+    match verify_gm107_p0_entry(io, device_id, subsystem_id) {
+        Ok(()) => (State::Verified, None),
+        Err(cause) => (State::Unverified, Some(cause)),
     }
-    Resolution::of(attachment)
-}
-
-/// `resolve` for a device whose registers cannot be reached: nothing is touched, the state is
-/// kept and the outcome is a failure.
-pub fn resolve_without_access(retained: Retained, epoch: u64) -> Resolution {
-    let mut attachment = Attachment::with_retained(false, Some(retained), epoch);
-    attachment.no_access();
-    Resolution::of(attachment)
 }
 
 /// `[kind, offset, value]` of a register failure for the kernel log: kind 1 = unsupported

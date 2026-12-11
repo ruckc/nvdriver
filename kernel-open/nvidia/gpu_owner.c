@@ -657,8 +657,8 @@ void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 of
         "entry state restored and verified",
         "RESTORE FAILED, clock state unknown",
         "DEVICE LOST, restore skipped without register access",
-        "kept entry state invalid after reset or suspend and dropped unwritten; entry state verified by read-back, nothing restored",
-        "kept entry state invalid after reset or suspend; CLOCK STATE NOT VERIFIED, session refused",
+        "earlier session ended without a confirmed restore; entry state now verified by read-back, nothing restored",
+        "earlier session ended without a confirmed restore; CLOCK STATE NOT VERIFIED, bring-up refused",
     };
     const char *text = state < ARRAY_SIZE(states) ? states[state] : "unknown state";
     if (!pci)
