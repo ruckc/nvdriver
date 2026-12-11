@@ -270,6 +270,9 @@ pub trait Engine {
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32>;
 
+    /// NVD-9 local diagnostic: print five words to the kernel log. No-op by default.
+    fn note(&mut self, _tag: u32, _a: u32, _b: u32, _c: u32, _d: u32) {}
+
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
@@ -1115,6 +1118,9 @@ pub struct PageDir {
     pub entries: u32,
     /// System memory (coherent) instead of video memory.
     pub sysmem: bool,
+    /// NVD-18: a Maxwell (MMU format version 1) tree: the instance block names it without the version-2 and
+    /// big-page bits, with a 40-bit address limit (`gm107/dev_ram.h`).
+    pub v1: bool,
 }
 
 /// An address space as the channel classes see it.
@@ -2178,6 +2184,7 @@ impl<A: RmAlloc> Table<A> {
                 address: pdb,
                 entries: 0,
                 sysmem: false,
+                v1: false,
             }
         } else {
             cleanup_rm_group(self, engine);
@@ -2540,9 +2547,14 @@ impl<A: RmAlloc> Table<A> {
             }
             Ok(Some(PdbWords::new(&directory, space.fault_capable)))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
+        // NVD-18: a Maxwell tree covers 40 bits (NV_RAMIN_ADR_LIMIT_HI is 7:0 on GM107)
+        let limit = if physical.directory.v1 {
+            physical.space.space.limit.min((1u64 << 40) - 1)
+        } else {
+            physical.space.space.limit
+        };
+        let mut result =
+            image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
         if result == status::OK {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
@@ -2730,6 +2742,36 @@ impl<A: RmAlloc> Table<A> {
             }
             _ => return status::INVALID_CLASS,
         };
+        if is_copy_class(request.class) || is_gr_class(request.class) {
+            let (rl, rl_set, grp) = self
+                .channel(request.client, request.parent)
+                .map(|c| (c.runlist, c.runlist_set, c.group))
+                .unwrap_or((!0, false, 0));
+            let (g_rl, g_asg, g_legacy) = self
+                .group(request.client, grp)
+                .map(|g| (g.runlist, g.runlist_assigned, g.legacy))
+                .unwrap_or((!0, false, false));
+            let members = self.member_count(request.client, grp) as u32;
+            engine.note(1, request.class, descriptor, engine_type, request.parent);
+            engine.note(
+                2,
+                rl,
+                rl_set as u32,
+                g_rl,
+                (g_asg as u32) | ((g_legacy as u32) << 1) | (members << 8),
+            );
+            if is_copy_class(request.class) {
+                for i in 0..10u32 {
+                    let on = (request.class_on)(request.class, ENGDESC_COPY | i) as u32;
+                    let r = engine
+                        .engine_runlist(ch_gpu, ENGINE_COPY0 + i)
+                        .unwrap_or(!0);
+                    engine.note(3, i, on, r, 0);
+                }
+                let gr = engine.engine_runlist(ch_gpu, ENGINE_GR0).unwrap_or(!0);
+                engine.note(4, gr, request.params.len() as u32, 0, 0);
+            }
+        }
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
@@ -3843,10 +3885,14 @@ impl<A: RmAlloc> Table<A> {
         let Some(gpu) = self.channel(client, handle).map(|c| c.gpu) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let Some(runlist) = engine.engine_runlist(gpu, engine_type) else {
+        let found = engine.engine_runlist(gpu, engine_type);
+        engine.note(6, engine_type, found.unwrap_or(!0), handle, 0);
+        let Some(runlist) = found else {
             return status::INVALID_ARGUMENT;
         };
-        self.set_runlist(client, handle, runlist)
+        let result = self.set_runlist(client, handle, runlist);
+        engine.note(7, engine_type, runlist, result.0, 0);
+        result
     }
 
     /// 0xc36f010a `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (`_nv039942rm`, 4 bytes).

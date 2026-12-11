@@ -1724,7 +1724,7 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -2323,6 +2323,15 @@ mod tests {
                 val: 0x8000_00c1
             }
         );
+        // The invalidate has drained once PRI_FIFO_EMPTY (bit 15) reads 1; idle hardware reads it set.
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: 0x100c80,
+                mask: 1 << 15,
+                expect: 1 << 15
+            }
+        );
     }
 
     #[test]
@@ -2620,7 +2629,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(

@@ -1400,7 +1400,7 @@ unsafe fn set_duplicated_page_directory(
         }
         let previous = rmapi_node::vaspace_page_directory(client, handle);
         let update = rmapi_node::set_vaspace_page_directory_staged(
-            client, handle, Some(root.phys), num_entries, !root.vidmem, false,
+            client, handle, Some(root.phys), num_entries, !root.vidmem, false, false,
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
@@ -4309,7 +4309,7 @@ mod gsp_root_recovery_tests {
     fn published_set_with_no_reply_requires_recovery() {
         use crate::rmapi_node::PageDirectoryUpdate;
 
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true, v1: false };
         let firmware_rejection = status::INVALID_STATE;
         for (reply, expected, needs_recovery) in [
             (Err((-110, true)), status::INVALID_STATE, true),
@@ -4382,8 +4382,8 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_set_timeout_revokes_candidate_and_restores_previous_before_invalidation() {
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
-        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true, v1: false };
+        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false, v1: false }));
         let mut recovery = GspRootRecovery::Revoke(Some(previous));
         assert_eq!(
             recovery.retry(
@@ -4403,7 +4403,7 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_set_timeout_revokes_candidate_when_no_previous_root() {
-        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false, v1: false }));
         let mut recovery = GspRootRecovery::Revoke(None);
         assert_eq!(
             recovery.retry(
@@ -4423,7 +4423,7 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_root_reclaim_retries_unconfirmed_revoke_restore_and_invalidation() {
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true, v1: false };
         let mut recovery = GspRootRecovery::Revoke(Some(previous));
         assert_eq!(
             recovery.retry(|_| Err(status::TIMEOUT), || panic!("revoke unconfirmed")),

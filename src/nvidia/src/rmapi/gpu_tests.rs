@@ -5025,6 +5025,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         address: 0x1000_0000,
         entries: 512,
         sysmem: false,
+        v1: false,
     };
     assert_eq!(
         node.classes.set_page_directory(cl, ext_va_a, Some(pd)),
@@ -5385,6 +5386,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
                 address: 0x3000_0000,
                 entries: 512,
                 sysmem: false,
+                v1: false,
             }),
         ),
         status::OK
@@ -12977,6 +12979,7 @@ mod pr10_tests {
             address: 0x2000_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
@@ -12998,6 +13001,7 @@ mod pr10_tests {
             address: 0x3000_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         let mut dup_top = [0u8; 28];
         dup_top[0..4].copy_from_slice(&cl.to_le_bytes());
@@ -13285,6 +13289,7 @@ mod pr10_tests {
             address: 0x3000_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes.set_split_vas_directory(cl, VAS, Some(vas_pdb)),
@@ -15010,6 +15015,7 @@ mod pr10_tests {
             address: 0x4400_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
@@ -16187,6 +16193,7 @@ mod pr10_tests {
             address: 0x5500_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
@@ -17340,6 +17347,7 @@ mod pr10_tests {
                     address: root_pdb,
                     entries: 512,
                     sysmem: false,
+                    v1: false,
                 }),
             ),
             status::OK
@@ -17630,6 +17638,7 @@ mod pr10_tests {
                     address: root_pdb,
                     entries: 512,
                     sysmem: false,
+                    v1: false,
                 }),
             ),
             status::OK
@@ -18951,11 +18960,13 @@ mod pr10_tests {
             address: 0x4400_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         let pdb2 = PageDir {
             address: 0x4500_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
@@ -19121,11 +19132,13 @@ mod pr10_tests {
             address: 0x4600_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         let pdb2 = PageDir {
             address: 0x4700_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
@@ -19496,6 +19509,7 @@ mod pr10_tests {
             address: 0x4800_0000,
             entries: 512,
             sysmem: false,
+            v1: false,
         };
         assert_eq!(
             node.classes
