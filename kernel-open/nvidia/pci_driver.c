@@ -1068,6 +1068,19 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
     }
+    /* The slot was reset: hardware state saved by an earlier session no longer describes
+     * the device. Advance the generation that suspend and revocation already advance, so
+     * state kept with an older value is discarded instead of restored. The runtime worker
+     * retired in error_detected and no diagnostic open is active, so no session holds the
+     * old value. */
+    {
+        struct nv_rs_pci *reset_lease = nv_rs_gpu_owner_pci_get(owner);
+
+        if (reset_lease) {
+            nv_rs_pci_advance_suspend_dma_gen(reset_lease);
+            nv_rs_pci_put(reset_lease);
+        }
+    }
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS) {
         pci_clear_master(pdev);

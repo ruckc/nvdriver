@@ -1365,12 +1365,16 @@ unlock:
     mutex_unlock(&p->access);
     return error;
 }
-static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
+/* `unless_revoked`: refuse with -EIO once suspend/AER has revoked the device. The check is
+ * made under `p->access`, the lock revocation takes, so no access follows a revocation. */
+static int nv_rs_pci_access(struct nv_rs_pci *p, u64 offset, u32 *value, bool write,
+                            bool unless_revoked)
 {
     int error = 0;
     if (!p || !value || (offset & 3)) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (unless_revoked && READ_ONCE(p->suspend_dma_revoked)) error = -EIO;
     else if (p->length < 4 || offset > p->length - 4) error = -ERANGE;
     else if (write) writel(*value, p->bar0 + offset);
     else *value = readl(p->bar0 + offset);
@@ -1754,11 +1758,11 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *p, u64 rel_off, const 
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
-    return nv_rs_pci_access(p, offset, value, false);
+    return nv_rs_pci_access(p, offset, value, false, false);
 }
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    int error = nv_rs_pci_access(p, offset, &value, true);
+    int error = nv_rs_pci_access(p, offset, &value, true, false);
 
 #ifndef NV_RS_PCI_HOST_FIXTURE
     /* Record reset-control writes and the suspect W1C on the 750 Ti fixture. */
@@ -1770,21 +1774,13 @@ int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 #endif
     return error;
 }
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    return nv_rs_pci_access(p, offset, value, false, true);
+}
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *p, u64 offset, u32 value)
 {
-    int error = 0;
-    if (!p || (offset & 3)) return -EINVAL;
-    mutex_lock(&p->access);
-    if (nv_rs_pci_is_removed(p))
-        error = -ENODEV;
-    else if (READ_ONCE(p->suspend_dma_revoked))
-        error = -EIO;
-    else if (p->length < 4 || offset > p->length - 4)
-        error = -ERANGE;
-    else
-        writel(value, p->bar0 + offset);
-    mutex_unlock(&p->access);
-    return error;
+    return nv_rs_pci_access(p, offset, &value, true, true);
 }
 int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *p,
                                           void (*fn)(void *),

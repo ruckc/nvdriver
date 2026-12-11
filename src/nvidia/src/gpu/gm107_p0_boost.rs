@@ -480,6 +480,18 @@ pub fn boost_gm107_p0(
     Ok(saved)
 }
 
+/// Read-only: confirms by read-back that the board presents an entry state
+/// `boost_gm107_p0` admits (fallback routes, idle PLLs, boot voltage setting).
+/// Writes nothing. This is the admission of `boost_gm107_p0`, for a caller that
+/// must know the clocks are not boosted without holding a valid saved state.
+pub fn verify_gm107_p0_entry(
+    io: &mut impl RegisterIo,
+    device_id: u16,
+    subsystem_id: u32,
+) -> Result<(), ClockError> {
+    capture(io, device_id, subsystem_id).map(drop)
+}
+
 /// Confirms the pre-boost routes and GPC cleanup before restoring the
 /// voltage. An error before these checks pass leaves the last commanded
 /// voltage in effect.

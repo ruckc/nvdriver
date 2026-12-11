@@ -89,6 +89,7 @@ int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, cons
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */
+int nv_rs_pci_read32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32_unless_suspend_revoked(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* Execute a non-sleeping callback under p->access iff the PCI lease is neither
  * removed (-ENODEV) nor suspend-DMA-revoked (-EIO). */

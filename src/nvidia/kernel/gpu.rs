@@ -112,10 +112,12 @@ pub struct KernelGpu {
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
     // GM107 graphics clock entry state that a session could not restore (failed restore or
-    // unreachable device), for the next session of this owner to restore before anything else.
-    // Memory only, per probed device: it is freed with this storage at device removal and
-    // module unload, and is lost on surprise removal and on host power loss or panic.
-    retained_gm107_p0: Cell<Option<nv_rs_core::gpu::gm107_p0_boost::SavedGraphicsClock>>,
+    // unreachable device), with the PCI suspend/reset generation of that session. The next
+    // session of this owner restores it before anything else if the generation is unchanged,
+    // and discards it otherwise. Memory only, per probed device: it is freed with this
+    // storage at device removal and module unload, and is lost on surprise removal and on
+    // host power loss or panic.
+    retained_gm107_p0: Cell<Option<nv_rs_core::gpu::gm107_p0_attach::Retained>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -614,13 +616,13 @@ impl GpuLease {
     /// runtime lock and the device-open gate serialize them).
     pub(crate) fn take_retained_gm107_p0(
         &self,
-    ) -> Option<nv_rs_core::gpu::gm107_p0_boost::SavedGraphicsClock> {
+    ) -> Option<nv_rs_core::gpu::gm107_p0_attach::Retained> {
         unsafe { (*self.raw.as_ptr()).retained_gm107_p0.take() }
     }
     /// Keeps (`Some`) or clears (`None`) the GM107 entry state when a session ends.
     pub(crate) fn retain_gm107_p0(
         &self,
-        saved: Option<nv_rs_core::gpu::gm107_p0_boost::SavedGraphicsClock>,
+        saved: Option<nv_rs_core::gpu::gm107_p0_attach::Retained>,
     ) {
         unsafe { (*self.raw.as_ptr()).retained_gm107_p0.set(saved) }
     }

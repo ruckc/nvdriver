@@ -96,6 +96,10 @@ int main(void){
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(NULL, 4, 0xdeadbeef) == -EINVAL);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 1, 0xdeadbeef) == -EINVAL);
  CHECK(nv_rs_pci_write32_unless_suspend_revoked(lease, 4, 0xdeadbeef) == -EIO);
+ v = 0x55aa55aa;
+ CHECK(nv_rs_pci_read32_unless_suspend_revoked(NULL, 4, &v) == -EINVAL);
+ CHECK(nv_rs_pci_read32_unless_suspend_revoked(lease, 4, NULL) == -EINVAL);
+ CHECK(nv_rs_pci_read32_unless_suspend_revoked(lease, 4, &v) == -EIO && v == 0x55aa55aa);
  CHECK(!nv_rs_pci_read32(lease, 4, &v) && v == 0x12345678);
  unsigned int ready_calls = 0;
  u32 shared_wptr = 0x11223344u;
@@ -118,6 +122,7 @@ int main(void){
  CHECK(!nv_rs_pci_bus_master_disable_for_gen(lease, generation + 2) && !p.master);
  CHECK(!nv_rs_pci_clear_suspend_dma_revoked(lease));
  CHECK(!nv_rs_pci_is_suspend_dma_revoked(lease));
+ CHECK(!nv_rs_pci_read32_unless_suspend_revoked(lease, 4, &v) && v == 0x12345678);
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, record_call_unless_revoked, &ready_calls) && ready_calls == 1);
  CHECK(!nv_rs_pci_call_unless_suspend_revoked(lease, NULL, NULL));
  CHECK(!nv_rs_pci_store_u32_release_unless_suspend_revoked(lease, &shared_wptr, 9) && shared_wptr == 9u);

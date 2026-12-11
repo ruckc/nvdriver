@@ -12,13 +12,34 @@
 //! `start`: one restore attempt, whether or not the boost is enabled now, and a failure
 //! refuses the session. Each failure ends the attempts of its session.
 //!
+//! The kept state is restoration data only while the hardware state that produced it is still
+//! there (`restore_gm107_p0`: "uninterrupted ownership"). The caller names that span with an
+//! epoch: a number that changes whenever the device may have been reset or powered down
+//! (suspend, lost-device revocation, bus or slot reset). `new` compares the epoch kept with
+//! the state against the current one. If they differ the state is no longer restoration
+//! data: it is never written to the device and never reported as restored.
+//!
+//! A changed epoch says only that the kept state is invalid. It does not say that the device
+//! was reset: a revocation that was later cleared changes the epoch too, and the clocks may
+//! still be boosted. So the session owes a verification instead (`verify`): the library's
+//! read-only entry-state admission. If it passes, the clocks are confirmed not boosted and
+//! the stale state is dropped (`State::Invalidated`). If it fails or the registers cannot be
+//! reached, the clock state is not known (`State::Unverified`): a failure that refuses the
+//! session like a failed restore, and the stale state is kept, still under its old epoch, so
+//! that every later session owes the verification again.
+//!
+//! A restore is a duty of every session that activates the engines of the device, including
+//! one that will not boost (parameter off, or a direct diagnostic open by the owner). Only
+//! `enabled` decides whether a session may start a new boost.
+//!
 //! Limits: the kept state exists only in memory, for as long as the caller keeps it. It is
 //! lost when the device's driver state is freed (device removal, module unload), on a
 //! surprise removal, and on host power loss or panic. A session that never ends never reaches
 //! its restore.
 
 use super::gm107_p0_boost::{
-    boost_gm107_p0, restore_gm107_p0, BoostError, ClockError, SavedGraphicsClock,
+    boost_gm107_p0, restore_gm107_p0, verify_gm107_p0_entry, BoostError, ClockError,
+    SavedGraphicsClock,
 };
 use super::registers::RegisterIo;
 
@@ -46,21 +67,46 @@ pub enum State {
     /// The device could not be reached for a restore: no register was touched, the boost was
     /// not restored by this driver and the saved entry state is kept.
     Lost = 7,
+    /// The entry state kept from an earlier session was invalid (the device may have been
+    /// reset or powered down since) and was dropped without being written. Nothing was
+    /// restored by this driver; a read-only check confirmed that the device presents an
+    /// admitted entry state, so the clocks are not boosted.
+    Invalidated = 8,
+    /// The kept entry state is invalid and the read-only check did not confirm an admitted
+    /// entry state, or could not run. Nothing was written. The clock state is not known and
+    /// the stale state is kept so that the next session checks again.
+    Unverified = 9,
 }
 
 impl State {
     /// The clock state is not confirmed to be the entry state or the boosted state.
     pub const fn is_failure(self) -> bool {
-        matches!(self, Self::Unrecovered | Self::RestoreFailed | Self::Lost)
+        matches!(
+            self,
+            Self::Unrecovered | Self::RestoreFailed | Self::Lost | Self::Unverified
+        )
     }
+}
+
+/// An entry state that is not confirmed restored, with the epoch of the hardware state that
+/// produced it.
+#[derive(Debug)]
+pub struct Retained {
+    pub saved: SavedGraphicsClock,
+    pub epoch: u64,
 }
 
 /// One session's boost: the enable decision, the saved entry state and the last outcome.
 #[derive(Debug)]
 pub struct Attachment {
     enabled: bool,
+    /// The epoch of this session: a state saved or kept here belongs to it.
+    epoch: u64,
     state: State,
     saved: Option<SavedGraphicsClock>,
+    /// A kept state from another epoch: never restoration data, only the record that a
+    /// verification is owed. It keeps its own epoch.
+    stale: Option<Retained>,
     cause: Option<ClockError>,
     /// `start` has run its boost.
     started: bool,
@@ -70,12 +116,20 @@ pub struct Attachment {
 
 impl Attachment {
     /// `retained` is the entry state an earlier session of the same device could not
-    /// restore, if any.
-    pub const fn new(enabled: bool, retained: Option<SavedGraphicsClock>) -> Self {
+    /// restore, if any. `epoch` is the device's current epoch (see the module text). A
+    /// retained state from another epoch never reaches a register: the session owes `verify`
+    /// instead of a restore.
+    pub fn new(enabled: bool, retained: Option<Retained>, epoch: u64) -> Self {
+        let (saved, stale) = match retained {
+            Some(kept) if kept.epoch == epoch => (Some(kept.saved), None),
+            other => (None, other),
+        };
         Self {
             enabled,
+            epoch,
             state: State::Off,
-            saved: retained,
+            saved,
+            stale,
             cause: None,
             started: false,
             spent: false,
@@ -91,10 +145,42 @@ impl Attachment {
         self.cause
     }
 
-    /// `start` would run the boost: enabled, not yet started, no restore outstanding and no
-    /// failure in this session.
+    /// `start` would run the boost: enabled, not yet started, no restore or verification
+    /// outstanding and no failure in this session.
     pub const fn wants_start(&self) -> bool {
-        self.enabled && !self.started && self.saved.is_none() && !self.state.is_failure()
+        self.enabled
+            && !self.started
+            && self.saved.is_none()
+            && self.stale.is_none()
+            && !self.state.is_failure()
+    }
+
+    /// `verify` would run: a kept state from another epoch is held and this session has not
+    /// failed its verification yet.
+    pub const fn verification_due(&self) -> bool {
+        self.stale.is_some() && !self.spent
+    }
+
+    /// Runs the read-only entry-state check once if `verification_due`. A pass drops the
+    /// stale state; a failure keeps it and ends the attempts of this session. Nothing is
+    /// written either way.
+    pub fn verify(&mut self, io: &mut impl RegisterIo, device_id: u16, subsystem_id: u32) -> State {
+        if !self.verification_due() {
+            return self.state;
+        }
+        match verify_gm107_p0_entry(io, device_id, subsystem_id) {
+            Ok(()) => {
+                self.stale = None;
+                self.cause = None;
+                self.state = State::Invalidated;
+            }
+            Err(cause) => {
+                self.cause = Some(cause);
+                self.spent = true;
+                self.state = State::Unverified;
+            }
+        }
+        self.state
     }
 
     /// `stop` would run a restore: a saved entry state is held and this session has not
@@ -104,9 +190,14 @@ impl Attachment {
     }
 
     /// Hands the saved entry state back to the caller when the session ends. `Some` only
-    /// while the entry state is not confirmed restored.
-    pub fn take_saved(&mut self) -> Option<SavedGraphicsClock> {
-        self.saved.take()
+    /// while the entry state is not confirmed restored or, for a stale state, not confirmed
+    /// absent. A state saved or restorable in this session carries this session's epoch; a
+    /// stale state keeps its own, so it never becomes restoration data again.
+    pub fn take_saved(&mut self) -> Option<Retained> {
+        let epoch = self.epoch;
+        self.stale
+            .take()
+            .or_else(|| self.saved.take().map(|saved| Retained { saved, epoch }))
     }
 
     /// Runs the boost once. Does nothing when not enabled, already started, or while a restore
@@ -178,7 +269,10 @@ impl Attachment {
     /// restore is given up for this session without any register access and its saved state
     /// is kept; a boost that has not started will not.
     pub fn no_access(&mut self) -> State {
-        if self.restore_due() {
+        if self.verification_due() {
+            self.spent = true;
+            self.state = State::Unverified;
+        } else if self.restore_due() {
             self.spent = true;
             self.state = State::Lost;
         } else if self.wants_start() {
