@@ -7,7 +7,7 @@ const DEVICE: u16 = 0x1380;
 const SUBSYSTEM: u32 = 0x3751_3842;
 
 fn started(io: &mut Io) -> Attachment {
-    let mut attachment = Attachment::new(true);
+    let mut attachment = Attachment::new(true, None);
     attachment.start(io, DEVICE, SUBSYSTEM, |_| {});
     attachment
 }
@@ -25,13 +25,13 @@ fn boosted_session() -> (Io, Attachment) {
 #[test]
 fn off_by_default_never_touches_a_register() {
     let mut io = Io::default();
-    let mut attachment = Attachment::new(false);
+    let mut attachment = Attachment::new(false, None);
     assert!(!attachment.wants_start());
     assert_eq!(
         attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
         State::Off
     );
-    assert!(!attachment.holds_saved());
+    assert!(!attachment.restore_due());
     assert_eq!(attachment.stop(&mut io, |_| {}), State::Off);
     assert_eq!(attachment.no_access(), State::Off);
     assert!(io.events.is_empty());
@@ -42,7 +42,7 @@ fn off_by_default_never_touches_a_register() {
 fn another_board_is_refused_by_the_library_without_register_access() {
     for (device, subsystem) in [(0x1380, 0x3751_1043), (0x13bc, SUBSYSTEM), (0x1b06, 0)] {
         let mut io = Io::default();
-        let mut attachment = Attachment::new(true);
+        let mut attachment = Attachment::new(true, None);
         assert_eq!(
             attachment.start(&mut io, device, subsystem, |_| {}),
             State::Refused
@@ -50,7 +50,7 @@ fn another_board_is_refused_by_the_library_without_register_access() {
         assert_eq!(attachment.cause(), Some(ClockError::UnsupportedBoard));
         assert_eq!(cause_words(attachment.cause()), [1, 0, 0]);
         assert!(!attachment.state().is_failure());
-        assert!(!attachment.holds_saved());
+        assert!(!attachment.restore_due());
         assert_eq!(attachment.stop(&mut io, |_| {}), State::Refused);
         assert!(io.events.is_empty());
     }
@@ -72,7 +72,7 @@ fn an_unqualified_entry_state_is_refused_without_a_write() {
 fn a_session_boosts_once() {
     let (mut io, mut attachment) = boosted_session();
     assert!(!attachment.wants_start());
-    assert!(attachment.holds_saved());
+    assert!(attachment.restore_due());
     assert_eq!(
         attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
         State::Boosted
@@ -100,6 +100,101 @@ fn the_restore_runs_exactly_once() {
         State::Restored
     );
     assert!(io.events.is_empty());
+    // A confirmed restore clears the saved state.
+    assert!(attachment.take_saved().is_none());
+}
+
+/// A boosted session whose restore failed at `MUX`: the mock with the fault removed and the
+/// state the device keeps for its next session.
+fn failed_session() -> (Io, Option<SavedGraphicsClock>) {
+    let (mut io, mut attachment) = boosted_session();
+    io.drop_write = Some((MUX, 1));
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
+    io.drop_write = None;
+    io.events.clear();
+    let retained = attachment.take_saved();
+    assert!(retained.is_some());
+    (io, retained)
+}
+
+/// Session start as the kernel glue runs it: the outstanding restore, then the boost.
+fn next_session(io: &mut Io, enabled: bool, retained: Option<SavedGraphicsClock>) -> Attachment {
+    let mut attachment = Attachment::new(enabled, retained);
+    if attachment.restore_due() {
+        attachment.stop(io, |_| {});
+    }
+    attachment.start(io, DEVICE, SUBSYSTEM, |_| {});
+    attachment
+}
+
+#[test]
+fn the_next_session_restores_first_and_then_boosts() {
+    let (mut io, retained) = failed_session();
+    let mut attachment = next_session(&mut io, true, retained);
+    assert_eq!(attachment.state(), State::Boosted);
+    let all = writes(&io);
+    let restored = all
+        .iter()
+        .position(|&write| write == (PWM_DUTY, PWM_PENDING | BOOT_DUTY))
+        .unwrap();
+    let boosted = all
+        .iter()
+        .position(|&write| write == (PWM_DUTY, PWM_PENDING | BOOST_DUTY))
+        .unwrap();
+    assert!(restored < boosted);
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+    assert_fallback(&io);
+    assert!(attachment.take_saved().is_none());
+}
+
+#[test]
+fn the_next_session_restores_even_with_the_boost_off() {
+    let (mut io, retained) = failed_session();
+    let mut attachment = next_session(&mut io, false, retained);
+    assert_eq!(attachment.state(), State::Restored);
+    assert!(!attachment.state().is_failure());
+    assert_fallback(&io);
+    assert!(attachment.take_saved().is_none());
+    io.events.clear();
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+    assert!(io.events.is_empty());
+}
+
+#[test]
+fn a_failed_retry_refuses_the_session_and_keeps_the_state() {
+    let (mut io, retained) = failed_session();
+    io.drop_write = Some((MUX, 1));
+    let mut attachment = next_session(&mut io, true, retained);
+    assert_eq!(attachment.state(), State::RestoreFailed);
+    assert!(attachment.state().is_failure());
+    // No boost was written, and the teardown of the refused session does not try again.
+    assert!(!writes(&io).contains(&(PWM_DUTY, PWM_PENDING | BOOST_DUTY)));
+    io.events.clear();
+    assert!(!attachment.restore_due());
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
+    assert!(io.events.is_empty());
+
+    // The state survives for a third session, which restores and clears it.
+    io.drop_write = None;
+    let mut attachment = next_session(&mut io, false, attachment.take_saved());
+    assert_eq!(attachment.state(), State::Restored);
+    assert_fallback(&io);
+    assert!(attachment.take_saved().is_none());
+}
+
+#[test]
+fn a_lost_device_at_the_next_start_keeps_the_state_without_register_access() {
+    let (mut io, retained) = failed_session();
+    let mut attachment = Attachment::new(true, retained);
+    assert_eq!(attachment.no_access(), State::Lost);
+    assert!(attachment.state().is_failure());
+    assert_eq!(
+        attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
+        State::Lost
+    );
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Lost);
+    assert!(io.events.is_empty());
+    assert!(attachment.take_saved().is_some());
 }
 
 #[test]
@@ -122,10 +217,12 @@ fn a_failed_restore_is_recorded_and_not_repeated() {
 
     io.drop_write = None;
     io.events.clear();
-    assert!(!attachment.holds_saved());
+    assert!(!attachment.restore_due());
     assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
     assert_eq!(attachment.no_access(), State::RestoreFailed);
     assert!(io.events.is_empty());
+    // The saved state is kept for the device's next session.
+    assert!(attachment.take_saved().is_some());
 }
 
 #[test]
@@ -133,12 +230,13 @@ fn a_lost_device_gets_no_register_access() {
     let (mut io, mut attachment) = boosted_session();
     assert_eq!(attachment.no_access(), State::Lost);
     assert!(attachment.state().is_failure());
-    assert!(!attachment.holds_saved());
+    assert!(!attachment.restore_due());
     assert_eq!(attachment.stop(&mut io, |_| {}), State::Lost);
     assert!(io.events.is_empty());
+    assert!(attachment.take_saved().is_some());
 
     // Before the boost: nothing is started later either.
-    let mut attachment = Attachment::new(true);
+    let mut attachment = Attachment::new(true, None);
     assert_eq!(attachment.no_access(), State::Refused);
     assert_eq!(
         attachment.start(&mut io, DEVICE, SUBSYSTEM, |_| {}),
@@ -174,7 +272,7 @@ fn an_unrecovered_transition_is_a_failure_and_restores_once_at_the_end() {
     assert_eq!(attachment.state(), State::Unrecovered);
     assert!(attachment.state().is_failure());
     assert_eq!(cause_words(attachment.cause()), [3, MUX, 1]);
-    assert!(attachment.holds_saved());
+    assert!(attachment.restore_due());
 
     io.drop_write = None;
     assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);

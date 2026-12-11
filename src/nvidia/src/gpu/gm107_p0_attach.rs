@@ -5,6 +5,17 @@
 //! The board rule, the entry-state admission and the read-back checks stay in
 //! `boost_gm107_p0` / `restore_gm107_p0`; nothing here repeats them. The caller owns the
 //! register backend exclusively from `start` until `stop` or `no_access`.
+//!
+//! The saved entry state is given up only by a confirmed restore. After a failed restore or
+//! an unreachable device the caller takes it back with `take_saved`, keeps it for the same
+//! device and hands it to the next session's `new`. That session must call `stop` before
+//! `start`: one restore attempt, whether or not the boost is enabled now, and a failure
+//! refuses the session. Each failure ends the attempts of its session.
+//!
+//! Limits: the kept state exists only in memory, for as long as the caller keeps it. It is
+//! lost when the device's driver state is freed (device removal, module unload), on a
+//! surprise removal, and on host power loss or panic. A session that never ends never reaches
+//! its restore.
 
 use super::gm107_p0_boost::{
     boost_gm107_p0, restore_gm107_p0, BoostError, ClockError, SavedGraphicsClock,
@@ -30,10 +41,10 @@ pub enum State {
     Boosted = 4,
     /// The entry state was restored and verified by read-back.
     Restored = 5,
-    /// The one restore of this session failed. The clock state is not known.
+    /// A restore failed. The clock state is not known; the saved entry state is kept.
     RestoreFailed = 6,
-    /// The device could not be reached when the session ended: no register was touched and
-    /// the boost was not restored by this driver.
+    /// The device could not be reached for a restore: no register was touched, the boost was
+    /// not restored by this driver and the saved entry state is kept.
     Lost = 7,
 }
 
@@ -51,15 +62,23 @@ pub struct Attachment {
     state: State,
     saved: Option<SavedGraphicsClock>,
     cause: Option<ClockError>,
+    /// `start` has run its boost.
+    started: bool,
+    /// A restore failed or was given up in this session: no further attempt here.
+    spent: bool,
 }
 
 impl Attachment {
-    pub const fn new(enabled: bool) -> Self {
+    /// `retained` is the entry state an earlier session of the same device could not
+    /// restore, if any.
+    pub const fn new(enabled: bool, retained: Option<SavedGraphicsClock>) -> Self {
         Self {
             enabled,
             state: State::Off,
-            saved: None,
+            saved: retained,
             cause: None,
+            started: false,
+            spent: false,
         }
     }
 
@@ -72,18 +91,27 @@ impl Attachment {
         self.cause
     }
 
-    /// `start` would run the boost: enabled and not yet started.
+    /// `start` would run the boost: enabled, not yet started, no restore outstanding and no
+    /// failure in this session.
     pub const fn wants_start(&self) -> bool {
-        self.enabled && matches!(self.state, State::Off)
+        self.enabled && !self.started && self.saved.is_none() && !self.state.is_failure()
     }
 
-    /// A saved entry state is waiting for its restore.
-    pub const fn holds_saved(&self) -> bool {
-        self.saved.is_some()
+    /// `stop` would run a restore: a saved entry state is held and this session has not
+    /// failed or given up a restore yet.
+    pub const fn restore_due(&self) -> bool {
+        self.saved.is_some() && !self.spent
     }
 
-    /// Runs the boost once. Does nothing when not enabled or already started. Pass the PCI
-    /// identity of the device behind `io`, as `boost_gm107_p0` takes it.
+    /// Hands the saved entry state back to the caller when the session ends. `Some` only
+    /// while the entry state is not confirmed restored.
+    pub fn take_saved(&mut self) -> Option<SavedGraphicsClock> {
+        self.saved.take()
+    }
+
+    /// Runs the boost once. Does nothing when not enabled, already started, or while a restore
+    /// is outstanding or has failed. Pass the PCI identity of the device behind `io`, as
+    /// `boost_gm107_p0` takes it.
     pub fn start(
         &mut self,
         io: &mut impl RegisterIo,
@@ -94,6 +122,7 @@ impl Attachment {
         if !self.wants_start() {
             return self.state;
         }
+        self.started = true;
         match boost_gm107_p0(io, device_id, subsystem_id, delay_us) {
             Ok(saved) => {
                 self.saved = Some(saved);
@@ -122,14 +151,22 @@ impl Attachment {
         self.state
     }
 
-    /// Runs the restore once, if a saved entry state is waiting. The saved state is given up
-    /// whether the restore succeeds or not: a later call does nothing.
+    /// Runs one restore if `restore_due`. A confirmed restore gives up the saved state; a
+    /// failed one keeps it and ends the attempts of this session.
     pub fn stop(&mut self, io: &mut impl RegisterIo, delay_us: impl FnMut(u32)) -> State {
+        if !self.restore_due() {
+            return self.state;
+        }
         if let Some(saved) = self.saved.take() {
             match restore_gm107_p0(io, saved, delay_us) {
-                Ok(()) => self.state = State::Restored,
+                Ok(()) => {
+                    self.cause = None;
+                    self.state = State::Restored;
+                }
                 Err(failed) => {
                     self.cause = Some(failed.cause);
+                    self.saved = Some(failed.saved);
+                    self.spent = true;
                     self.state = State::RestoreFailed;
                 }
             }
@@ -137,12 +174,15 @@ impl Attachment {
         self.state
     }
 
-    /// The registers cannot be reached (device removed, bus lost, access revoked). A waiting
-    /// restore is given up without any register access; a boost that has not started will not.
+    /// The registers cannot be reached (device removed, bus lost, access revoked). A due
+    /// restore is given up for this session without any register access and its saved state
+    /// is kept; a boost that has not started will not.
     pub fn no_access(&mut self) -> State {
-        if self.saved.take().is_some() {
+        if self.restore_due() {
+            self.spent = true;
             self.state = State::Lost;
         } else if self.wants_start() {
+            self.started = true;
             self.state = State::Refused;
         }
         self.state
