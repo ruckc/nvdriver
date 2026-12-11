@@ -2897,6 +2897,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Before any engine stage below: a GM107 clock state that an earlier session of this
+    // device left unresolved is restored or verified here, or the bring-up stops.
+    #[cfg(not(nv_rs_edu_guest))]
+    gm107_boost_resolve(lease, &mut guard)?;
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -3167,8 +3172,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 userd_eligible,
             )?;
             // The engines are active and no client has been admitted: the first
-            // `nv_rs_runtime_park_wait` below publishes the session. An unconfirmed clock
-            // state ends the bring-up through the teardown below.
+            // `nv_rs_runtime_park_wait` below publishes the session. This is only the
+            // session's own boost; an earlier session's state was resolved before the first
+            // engine stage (`gm107_boost_resolve`). An unconfirmed clock state ends the
+            // bring-up through the teardown below.
             let mut gm107_boost = gm107_boost_start(lease);
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
@@ -3275,10 +3282,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 #[cfg(not(nv_rs_edu_guest))]
 fn gm107_boost_report(
     pci: *mut core::ffi::c_void,
-    attachment: &nv_rs_core::gpu::gm107_p0_attach::Attachment,
+    state: nv_rs_core::gpu::gm107_p0_attach::State,
+    cause: Option<nv_rs_core::gpu::gm107_p0_boost::ClockError>,
 ) {
-    let [kind, offset, value] = nv_rs_core::gpu::gm107_p0_attach::cause_words(attachment.cause());
-    unsafe { nv_rs_gm107_p0_boost_log(pci, attachment.state() as u32, kind, offset, value) };
+    let [kind, offset, value] = nv_rs_core::gpu::gm107_p0_attach::cause_words(cause);
+    unsafe { nv_rs_gm107_p0_boost_log(pci, state as u32, kind, offset, value) };
 }
 
 /// The GM107 clock registers of a device whose register operations are locked. Every read and
@@ -3337,88 +3345,105 @@ fn gm107_boost_restore(
         ),
         _ => attachment.no_access(),
     };
-    gm107_boost_report(pci, attachment);
+    gm107_boost_report(pci, attachment.state(), attachment.cause());
+}
+
+/// Resolves the GM107 clock state that an earlier session of this device could not restore,
+/// before this bring-up runs any engine stage. The caller holds the register lock of the
+/// bring-up and has done nothing to the device but enable bus mastering.
+///
+/// - The kept state belongs to the current PCI suspend generation (no suspend, revocation or
+///   slot reset since the session that saved it): one restore attempt.
+/// - It is from another generation: it is never written. A changed generation does not prove
+///   a reset (a cleared revocation changes it too, and the clocks may still be boosted), so
+///   the library's read-only entry-state check runs instead. A pass drops the record
+///   ("invalidated": verified not boosted, nothing restored by this driver).
+/// - A failed restore, a failed check or an unreachable device: the clock state is not
+///   known. The record is kept and the bring-up is refused with `-EIO` here, before any
+///   engine is touched, in this and every later session until it resolves.
+///
+/// This runs for every bring-up of the device, whatever the `gm107_p0_boost` parameter says
+/// and whoever opens it. That includes a direct diagnostic open, deliberately: it is the same
+/// owner, serialized against the runtime session by the runtime lock and the device-open
+/// gate, and it brings up the engines like any session, so it must not run them on a clock
+/// state this driver left unresolved. It gets no other authority: only `gm107_boost_start`
+/// boosts, and only on the runtime thread.
+///
+/// The restore and the check need BAR0 access only: the GPC/HUBK clock and voltage PWM
+/// registers, none of the engines brought up below. With nothing kept (always the case
+/// unless a boost was used and its restore failed) no register is read, no further lock is
+/// taken and nothing is logged.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_boost_resolve(
+    lease: &GpuLease,
+    guard: &mut crate::gpu::LockedGpuRegisters,
+) -> Result<(), i32> {
+    let Some(retained) = lease.take_retained_gm107_p0() else {
+        return Ok(());
+    };
+    let pci = lease.pci_token();
+    let generation = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
+    let lost = unsafe {
+        nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
+    };
+    let resolution = match (!lost).then(|| lease.device().ok()).flatten() {
+        Some(device) => nv_rs_core::gpu::gm107_p0_attach::resolve(
+            retained,
+            generation,
+            &mut Gm107ClockIo {
+                pci,
+                _locked: guard,
+            },
+            device,
+            // The identity comes from the PCI device behind the register backend.
+            unsafe { nv_rs_pci_subsystem_id(pci) },
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ),
+        None => nv_rs_core::gpu::gm107_p0_attach::resolve_without_access(retained, generation),
+    };
+    gm107_boost_report(pci, resolution.state, resolution.cause);
+    let failed = resolution.state.is_failure();
+    lease.retain_gm107_p0(resolution.kept);
+    if failed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 /// Opt-in graphics clock boost of the qualified GM107 board (`gm107_p0_boost=1`, default
-/// off), run once per runtime session by the runtime thread. The library call refuses every
-/// other board and entry state; no board rule is repeated here. A direct diagnostic open does
-/// not park and serves no client, so it does not boost.
+/// off), run once per runtime session by the runtime thread, after the engines are active and
+/// before the first client. The library call refuses every other board and entry state; no
+/// board rule is repeated here. A direct diagnostic open does not park and serves no client,
+/// so it does not boost.
 ///
-/// An entry state that an earlier session of this device could not restore is restored first:
-/// one attempt, before any boost and also with the parameter off. If it fails, the state is
-/// kept and the caller refuses the bring-up.
-///
-/// This restore is deliberately not limited to the runtime thread. A direct diagnostic open
-/// reaches this function only as the same owner, serialized against the runtime session by
-/// the runtime lock and the device-open gate, and it activates the engines like any session.
-/// It must not run them on a clock state this driver left unrestored, so it owes the restore
-/// too. It gets no other authority: it never starts a boost.
-///
-/// The kept state is used only if the device has not been reset or powered down since the
-/// session that saved it. The PCI suspend generation names that span: every suspend,
-/// lost-device revocation, revocation clear and AER slot reset advances it. A kept state from
-/// another generation is never written to the device. A changed generation does not prove a
-/// reset (a cleared revocation changes it too, and the clocks may still be boosted), so the
-/// session runs the library's read-only entry-state check instead. If it passes, the kept
-/// state is dropped and the session continues ("invalidated": verified not boosted, nothing
-/// restored by this driver). If it fails or the registers cannot be reached, the clock state
-/// is not known: the kept record stays and the caller refuses the bring-up, as after a failed
-/// restore, in this and every later session until the check passes. The state lives in this
-/// device's `KernelGpu`
-/// (`retained_gm107_p0`) between sessions and in the session's `Attachment` during one; it is
-/// cleared only by a confirmed restore. It is lost when that storage is freed (device removal,
+/// This step never restores or verifies an earlier session's state: `gm107_boost_resolve`
+/// did that before the first engine stage, and the `Attachment` made here cannot hold one.
+/// The state this session saves lives in its `Attachment` and, if `gm107_boost_stop` cannot
+/// confirm the restore, in this device's `KernelGpu` (`retained_gm107_p0`) with the PCI
+/// suspend generation of this session. It is lost when that storage is freed (device removal,
 /// module unload), on surprise removal and on host power loss or panic, and a runtime thread
 /// that never retires never reaches its restore.
 ///
-/// With the parameter off and nothing retained no lock is taken, no register is read and
-/// nothing is logged.
+/// With the parameter off no lock is taken, no register is read and nothing is logged.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Attachment {
     let pci = lease.pci_token();
-    let retained = lease.take_retained_gm107_p0();
-    // With nothing kept the generation is not read: the parameter-off path takes no lock.
     let enabled = unsafe { nv_rs_gm107_p0_boost() && nv_rs_is_runtime_kthread() };
-    let generation = if enabled || retained.is_some() {
+    // The generation is not read with the parameter off: that path takes no lock.
+    let generation = if enabled {
         unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) }
     } else {
         0
     };
-    let mut attachment =
-        nv_rs_core::gpu::gm107_p0_attach::Attachment::new(enabled, retained, generation);
-    if attachment.restore_due() {
-        gm107_boost_restore(lease, &mut attachment);
-    }
-    if !attachment.wants_start() && !attachment.verification_due() {
+    let mut attachment = nv_rs_core::gpu::gm107_p0_attach::Attachment::new(enabled, generation);
+    if !attachment.wants_start() {
         return attachment;
     }
     // The identity comes from the PCI device behind the register backend.
     let subsystem = unsafe { nv_rs_pci_subsystem_id(pci) };
-    if attachment.verification_due() {
-        let lost = unsafe {
-            nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci)
-        };
-        match (!lost)
-            .then(|| lease.device().ok())
-            .flatten()
-            .and_then(|device| unsafe { lease.lock_register_io() }.ok().map(|g| (device, g)))
-        {
-            Some((device, mut guard)) => attachment.verify(
-                &mut Gm107ClockIo {
-                    pci,
-                    _locked: &mut guard,
-                },
-                device,
-                subsystem,
-            ),
-            None => attachment.no_access(),
-        };
-        gm107_boost_report(pci, &attachment);
-        if !attachment.wants_start() {
-            return attachment;
-        }
-    }
     match lease
         .device()
         .and_then(|device| unsafe { lease.lock_register_io() }.map(|guard| (device, guard)))
@@ -3434,7 +3459,7 @@ fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Atta
         ),
         Err(_) => attachment.no_access(),
     };
-    gm107_boost_report(pci, &attachment);
+    gm107_boost_report(pci, attachment.state(), attachment.cause());
     attachment
 }
 

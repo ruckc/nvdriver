@@ -32,6 +32,13 @@
 //! one that will not boost (parameter off, or a direct diagnostic open by the owner). Only
 //! `enabled` decides whether a session may start a new boost.
 //!
+//! Order within a session. The kept state of an earlier session is resolved (restored, or
+//! verified when stale) by `resolve` / `resolve_without_access` BEFORE the session brings up
+//! any engine, and an unresolved state refuses the session there. The boost of the session
+//! itself starts later, where the session is ready for clients. The two steps are separate
+//! entry points on purpose: an `Attachment` made by `new` never holds an earlier session's
+//! state, so the later step cannot restore or verify one.
+//!
 //! Limits: the kept state exists only in memory, for as long as the caller keeps it. It is
 //! lost when the device's driver state is freed (device removal, module unload), on a
 //! surprise removal, and on host power loss or panic. A session that never ends never reaches
@@ -115,11 +122,16 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// The boost of one session, after `resolve` has cleared any earlier state. `epoch` is
+    /// the device's current epoch (see the module text).
+    pub fn new(enabled: bool, epoch: u64) -> Self {
+        Self::with_retained(enabled, None, epoch)
+    }
+
     /// `retained` is the entry state an earlier session of the same device could not
-    /// restore, if any. `epoch` is the device's current epoch (see the module text). A
-    /// retained state from another epoch never reaches a register: the session owes `verify`
-    /// instead of a restore.
-    pub fn new(enabled: bool, retained: Option<Retained>, epoch: u64) -> Self {
+    /// restore, if any. A retained state from another epoch never reaches a register: it
+    /// owes `verify` instead of a restore. Only `resolve` builds this outside tests.
+    pub(crate) fn with_retained(enabled: bool, retained: Option<Retained>, epoch: u64) -> Self {
         let (saved, stale) = match retained {
             Some(kept) if kept.epoch == epoch => (Some(kept.saved), None),
             other => (None, other),
@@ -281,6 +293,54 @@ impl Attachment {
         }
         self.state
     }
+}
+
+/// The outcome of resolving an earlier session's kept state.
+#[derive(Debug)]
+pub struct Resolution {
+    pub state: State,
+    pub cause: Option<ClockError>,
+    /// `Some` while the state is not resolved: keep it for the device and refuse the session.
+    pub kept: Option<Retained>,
+}
+
+impl Resolution {
+    fn of(mut attachment: Attachment) -> Self {
+        Self {
+            state: attachment.state,
+            cause: attachment.cause,
+            kept: attachment.take_saved(),
+        }
+    }
+}
+
+/// Resolves the state an earlier session of the device kept, before this session brings up
+/// any engine: one restore if the state belongs to the current epoch, the read-only check if
+/// it is stale. Never starts a boost. `kept` is `None` and the state is not a failure exactly
+/// when the session may go on.
+pub fn resolve(
+    retained: Retained,
+    epoch: u64,
+    io: &mut impl RegisterIo,
+    device_id: u16,
+    subsystem_id: u32,
+    delay_us: impl FnMut(u32),
+) -> Resolution {
+    let mut attachment = Attachment::with_retained(false, Some(retained), epoch);
+    if attachment.restore_due() {
+        attachment.stop(io, delay_us);
+    } else {
+        attachment.verify(io, device_id, subsystem_id);
+    }
+    Resolution::of(attachment)
+}
+
+/// `resolve` for a device whose registers cannot be reached: nothing is touched, the state is
+/// kept and the outcome is a failure.
+pub fn resolve_without_access(retained: Retained, epoch: u64) -> Resolution {
+    let mut attachment = Attachment::with_retained(false, Some(retained), epoch);
+    attachment.no_access();
+    Resolution::of(attachment)
 }
 
 /// `[kind, offset, value]` of a register failure for the kernel log: kind 1 = unsupported
