@@ -363,10 +363,27 @@ impl PcieBifState {
             return Err(NvStatus(0x1f));
         }
 
-        let before_st = self.read_link_status(io)?;
-        if before_st.speed == target {
-            return Ok((before_st.speed, before_st.speed));
+        let before_lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        if (before_lcs >> 20) == 0xbad || before_lcs == u32::MAX {
+            return Err(NvStatus(0x56));
         }
+        let before_speed =
+            PcieSpeed::from_raw(((before_lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
+        let before_width = ((before_lcs >> 20) & 0x3f) as u8;
+        if before_speed == target {
+            return Ok((before_speed, before_speed));
+        }
+        // Validate and encode the current negotiated width (`[22:20]`) before
+        // asserting the XP speed-change gate so unreadable/invalid widths
+        // (e.g. `63` from an all-ones read) never program x16 (`0`).
+        let width_bits = match before_width {
+            1 => 7u32 << 20,
+            2 => 6u32 << 20,
+            4 => 5u32 << 20,
+            8 => 4u32 << 20,
+            16 => 0u32,
+            _ => return Err(NvStatus(0x40)), // NV_ERR_INVALID_STATE
+        };
 
         // Save and assert `0x8b8c0` bit 2 (`_nv017105rm` `0x106eae..0x106ed8`).
         let orig_gate = io.read32(NV_XP_SPEED_CHANGE_GATE)?;
@@ -398,14 +415,7 @@ impl PcieBifState {
                 return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
             }
 
-            // Encode target rate (`[19:18]`) and preserve negotiated width (`[22:20]`).
-            let width_bits = match before_st.width {
-                1 => 7u32 << 20,
-                2 => 6u32 << 20,
-                4 => 5u32 << 20,
-                8 => 4u32 << 20,
-                _ => 0u32,
-            };
+            // Encode target rate (`[19:18]`) and preserve validated negotiated width (`[22:20]`).
             let desired = (cfg0 & !(XP_LINK_CFG0_MAX_RATE_MASK | XP_LINK_CFG0_TX_WIDTH_MASK))
                 | rate_bits
                 | width_bits;
@@ -427,23 +437,28 @@ impl PcieBifState {
             // Up to 11 speed-change attempts (`0x107023..0x1070f4`).
             let trigger =
                 (desired & !XP_LINK_CFG0_DIRECTIVE_MASK) | XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED;
-            let mut last_speed = before_st.speed;
+            let mut last_speed = before_speed;
             for _ in 0..11 {
                 io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
+                let mut settled = false;
                 for _ in 0..200 {
                     let v = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
                     // Transient 0xffff_ffff during link recovery is tolerated (`0x107073`).
                     if v != u32::MAX && (v & XP_LINK_CFG0_BUSY_MASK) == 0 {
+                        settled = true;
                         break;
                     }
                     delay_us(200);
+                }
+                if !settled {
+                    continue;
                 }
                 let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
                 if lcs != u32::MAX {
                     if let Some(cur) = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8) {
                         last_speed = cur;
                         if cur == target {
-                            return Ok((before_st.speed, cur));
+                            return Ok((before_speed, cur));
                         }
                     }
                 }
@@ -1077,5 +1092,42 @@ mod tests {
             Err(NvStatus(0xffff))
         );
         assert_eq!(bad.cfg0_writes, 0);
+
+        // Unreadable (`0xffff_ffff`) or invalid entry link width must fail before any XP write.
+        struct RejectEntryRegs {
+            lcs: u32,
+            writes: u32,
+        }
+        impl RegisterIo for RejectEntryRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.lcs
+                } else {
+                    0
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                Ok(())
+            }
+        }
+        let mut all_ones = RejectEntryRegs {
+            lcs: u32::MAX,
+            writes: 0,
+        };
+        assert_eq!(
+            bif.change_bus_speed_xp(&mut all_ones, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x56))
+        );
+        assert_eq!(all_ones.writes, 0);
+        let mut bad_width = RejectEntryRegs {
+            lcs: (6 << 20) | (1 << 16),
+            writes: 0,
+        };
+        assert_eq!(
+            bif.change_bus_speed_xp(&mut bad_width, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(bad_width.writes, 0);
     }
 }
