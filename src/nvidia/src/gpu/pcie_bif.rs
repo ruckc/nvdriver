@@ -363,9 +363,18 @@ impl PcieBifState {
             return Err(NvStatus(0x1f));
         }
 
-        let before_lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        let mut before_lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
         if (before_lcs >> 20) == 0xbad || before_lcs == u32::MAX {
             return Err(NvStatus(0x56));
+        }
+        if (before_lcs & LINK_STATUS_TRAINING_BIT) != 0 {
+            // Wait for any in-flight link training to settle before reading the baseline
+            // speed/width or taking the already-at-target no-op fast path.
+            Self::wait_for_link_training_clear(io, &mut delay_us)?;
+            before_lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if (before_lcs >> 20) == 0xbad || before_lcs == u32::MAX {
+                return Err(NvStatus(0x56));
+            }
         }
         let before_speed =
             PcieSpeed::from_raw(((before_lcs >> 16) & 0xf) as u8).ok_or(NvStatus(0x40))?;
