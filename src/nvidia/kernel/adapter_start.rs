@@ -1758,7 +1758,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    delay_us: impl FnMut(u32),
+    mut delay_us: impl FnMut(u32),
 ) -> Option<(
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
     nv_rs_core::gpu::pcie_bif::PcieSpeed,
@@ -1766,15 +1766,24 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 )> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+    let res = nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
         req_gen,
         device_max,
         upstream_raw,
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         io,
-        delay_us,
-    )
+        &mut delay_us,
+    );
+    if let Some((before, effective, after)) = res {
+        if after < effective && effective <= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3 {
+            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(device_max);
+            if let Ok((_, xp_after)) = bif.change_bus_speed_xp(io, effective, &mut delay_us) {
+                return Some((before, effective, xp_after));
+            }
+        }
+    }
+    res
 }
 
 #[inline(never)]

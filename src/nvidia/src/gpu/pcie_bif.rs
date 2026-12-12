@@ -13,6 +13,20 @@ pub const NV_XVE_LINK_CONTROL_STATUS: u32 = 0x0008_8088;
 pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 /// `NV_XVE_PRIV_XV_0` (ASPM CYAs / L0s & L1 hardware disables).
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
+/// `NV_XP_DL_CYA_0` / L0s/L1 speed-change gate (`_nv017105rm` `0x106eae`).
+pub const NV_XP_SPEED_CHANGE_GATE: u32 = 0x0008_b8c0;
+pub const XP_SPEED_CHANGE_GATE_BIT: u32 = 1 << 2;
+/// `NV_XP_PL_LINK_CONFIG_0` (`_nv017105rm` `0x106f21`: `MAX_LINK_RATE[19:18]`,
+/// `TARGET_TX_WIDTH[22:20]`, `LTSSM_DIRECTIVE[3:0]`, `LTSSM_STATUS[4]`).
+pub const NV_XP_PL_LINK_CONFIG_0: u32 = 0x0008_c040;
+pub const XP_LINK_CFG0_BUSY_MASK: u32 = 0x1f;
+pub const XP_LINK_CFG0_DIRECTIVE_MASK: u32 = 0x0f;
+pub const XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED: u32 = 0x01;
+pub const XP_LINK_CFG0_MAX_RATE_MASK: u32 = 0x3 << 18;
+pub const XP_LINK_CFG0_MAX_RATE_GEN1: u32 = 0x2 << 18;
+pub const XP_LINK_CFG0_MAX_RATE_GEN2: u32 = 0x1 << 18;
+pub const XP_LINK_CFG0_MAX_RATE_GEN3: u32 = 0x0 << 18;
+pub const XP_LINK_CFG0_TX_WIDTH_MASK: u32 = 0x7 << 20;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
@@ -323,6 +337,136 @@ impl PcieBifState {
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
         self.transition_link_speed_with_retrain_tracked(io, requested, upstream_max, delay_us)
             .map_err(|(st, _)| st)
+    }
+
+    /// Programs `NV_XP_PL_LINK_CONFIG_0` (`0x8c040`) to transition a Kepler/Maxwell/Pascal/Volta
+    /// PCIe link to Gen1/Gen2/Gen3 (`_nv017105rm` `0x106e50..0x1072e9`).
+    ///
+    /// Writing `NV_XVE_LINK_CONTROL_STATUS` bit 5 (`LINK_CTRL_RETRAIN_BIT`) on a PCIe endpoint
+    /// is ignored by hardware per the PCIe spec; NVIDIA's XP LTSSM executes the autonomous
+    /// speed change when `MAX_LINK_RATE[19:18]`, `TARGET_TX_WIDTH[22:20]`, and
+    /// `LTSSM_DIRECTIVE = 1` are programmed in `NV_XP_PL_LINK_CONFIG_0` while `0x8b8c0` bit 2
+    /// holds L0s/L1 idle out.
+    pub fn change_bus_speed_xp(
+        &self,
+        io: &mut impl RegisterIo,
+        target: PcieSpeed,
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let rate_bits = match target {
+            PcieSpeed::Gen1 => XP_LINK_CFG0_MAX_RATE_GEN1,
+            PcieSpeed::Gen2 => XP_LINK_CFG0_MAX_RATE_GEN2,
+            PcieSpeed::Gen3 => XP_LINK_CFG0_MAX_RATE_GEN3,
+            _ => return Err(NvStatus(0x1f)), // NV_ERR_INVALID_ARGUMENT
+        };
+        if target > self.max_speed {
+            return Err(NvStatus(0x1f));
+        }
+
+        let before_st = self.read_link_status(io)?;
+        if before_st.speed == target {
+            return Ok((before_st.speed, before_st.speed));
+        }
+
+        // Save and assert `0x8b8c0` bit 2 (`_nv017105rm` `0x106eae..0x106ed8`).
+        let orig_gate = io.read32(NV_XP_SPEED_CHANGE_GATE)?;
+        if (orig_gate >> 20) == 0xbad || orig_gate == u32::MAX {
+            return Err(NvStatus(0x56));
+        }
+        io.write32(
+            NV_XP_SPEED_CHANGE_GATE,
+            orig_gate | XP_SPEED_CHANGE_GATE_BIT,
+        )?;
+
+        let res = (|| {
+            // Wait for LTSSM directive/status idle (`(cfg0 & 0x1f) == 0`).
+            let mut cfg0 = 0u32;
+            let mut idle = false;
+            for _ in 0..200 {
+                let v = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
+                if (v >> 20) == 0xbad || v == u32::MAX {
+                    return Err(NvStatus(0x56));
+                }
+                cfg0 = v;
+                if (v & XP_LINK_CFG0_BUSY_MASK) == 0 {
+                    idle = true;
+                    break;
+                }
+                delay_us(100);
+            }
+            if !idle {
+                return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
+            }
+
+            // Encode target rate (`[19:18]`) and preserve negotiated width (`[22:20]`).
+            let width_bits = match before_st.width {
+                1 => 7u32 << 20,
+                2 => 6u32 << 20,
+                4 => 5u32 << 20,
+                8 => 4u32 << 20,
+                _ => 0u32,
+            };
+            let desired = (cfg0 & !(XP_LINK_CFG0_MAX_RATE_MASK | XP_LINK_CFG0_TX_WIDTH_MASK))
+                | rate_bits
+                | width_bits;
+
+            // Write target configuration and wait for readback match (`0x106fcd..0x107011`).
+            let mut latched = false;
+            for _ in 0..100 {
+                io.write32(NV_XP_PL_LINK_CONFIG_0, desired)?;
+                if io.read32(NV_XP_PL_LINK_CONFIG_0)? == desired {
+                    latched = true;
+                    break;
+                }
+                delay_us(50);
+            }
+            if !latched {
+                return Err(NvStatus(0x65));
+            }
+
+            // Up to 11 speed-change attempts (`0x107023..0x1070f4`).
+            let trigger =
+                (desired & !XP_LINK_CFG0_DIRECTIVE_MASK) | XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED;
+            let mut last_speed = before_st.speed;
+            for _ in 0..11 {
+                io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
+                for _ in 0..200 {
+                    let v = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
+                    // Transient 0xffff_ffff during link recovery is tolerated (`0x107073`).
+                    if v != u32::MAX && (v & XP_LINK_CFG0_BUSY_MASK) == 0 {
+                        break;
+                    }
+                    delay_us(200);
+                }
+                let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+                if lcs != u32::MAX {
+                    if let Some(cur) = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8) {
+                        last_speed = cur;
+                        if cur == target {
+                            return Ok((before_st.speed, cur));
+                        }
+                    }
+                }
+            }
+
+            // Re-sync `MAX_LINK_RATE` to the actual negotiated speed (`0x1070fa..0x10714b`).
+            if let Ok(cur_cfg0) = io.read32(NV_XP_PL_LINK_CONFIG_0) {
+                let sync_rate = match last_speed {
+                    PcieSpeed::Gen2 => XP_LINK_CFG0_MAX_RATE_GEN2,
+                    PcieSpeed::Gen3 => XP_LINK_CFG0_MAX_RATE_GEN3,
+                    _ => XP_LINK_CFG0_MAX_RATE_GEN1,
+                };
+                let _ = io.write32(
+                    NV_XP_PL_LINK_CONFIG_0,
+                    (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | sync_rate,
+                );
+            }
+            Err(NvStatus(0xffff))
+        })();
+
+        // Always restore `0x8b8c0` (`0x10718d..0x1071a0`).
+        let _ = io.write32(NV_XP_SPEED_CHANGE_GATE, orig_gate);
+        res
     }
 
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.
@@ -763,5 +907,70 @@ mod tests {
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
         assert_eq!(rf.lcs2_writes, 2);
         assert_eq!(rf.retrain_strobes, 1);
+    }
+
+    #[test]
+    fn change_bus_speed_xp_programs_link_config0_and_restores_gate() {
+        struct MockXpRegs {
+            lcs: u32,
+            gate: u32,
+            cfg0: u32,
+            saw_gate_set: bool,
+            saw_trigger: bool,
+        }
+        impl RegisterIo for MockXpRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XP_SPEED_CHANGE_GATE => self.gate,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XP_SPEED_CHANGE_GATE => {
+                        self.gate = value;
+                        if (value & XP_SPEED_CHANGE_GATE_BIT) != 0 {
+                            self.saw_gate_set = true;
+                        }
+                    }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & XP_LINK_CFG0_DIRECTIVE_MASK)
+                            == XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED
+                        {
+                            self.saw_trigger = true;
+                            // Verify x8 width (4 << 20) and Gen3 rate (0 << 18).
+                            assert_eq!(
+                                value & XP_LINK_CFG0_MAX_RATE_MASK,
+                                XP_LINK_CFG0_MAX_RATE_GEN3
+                            );
+                            assert_eq!(value & XP_LINK_CFG0_TX_WIDTH_MASK, 4 << 20);
+                            // Simulate successful Gen3 transition and LTSSM idle clear.
+                            self.cfg0 = value & !XP_LINK_CFG0_BUSY_MASK;
+                            self.lcs = (8 << 20) | (3 << 16);
+                        } else {
+                            self.cfg0 = value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut regs = MockXpRegs {
+            lcs: (8 << 20) | (1 << 16), // Gen1 x8 (as on GM200 mif at boot)
+            gate: 0x0000_0010,
+            cfg0: XP_LINK_CFG0_MAX_RATE_GEN1 | (4 << 20),
+            saw_gate_set: false,
+            saw_trigger: false,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        let res = bif.change_bus_speed_xp(&mut regs, PcieSpeed::Gen3, |_| {});
+        assert_eq!(res, Ok((PcieSpeed::Gen1, PcieSpeed::Gen3)));
+        assert!(regs.saw_gate_set);
+        assert!(regs.saw_trigger);
+        assert_eq!(regs.gate, 0x0000_0010); // gate restored unconditionally
     }
 }
