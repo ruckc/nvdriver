@@ -449,24 +449,32 @@ impl PcieBifState {
                 }
             }
 
-            // Re-sync `MAX_LINK_RATE` to the actual negotiated speed (`0x1070fa..0x10714b`).
+            // Re-sync `MAX_LINK_RATE` to the actual negotiated speed (`0x1070fa..0x10714b`),
+            // skipping the write if `0x8c040` is unreadable (`0xbad*` or `0xffff_ffff`).
             if let Ok(cur_cfg0) = io.read32(NV_XP_PL_LINK_CONFIG_0) {
-                let sync_rate = match last_speed {
-                    PcieSpeed::Gen2 => XP_LINK_CFG0_MAX_RATE_GEN2,
-                    PcieSpeed::Gen3 => XP_LINK_CFG0_MAX_RATE_GEN3,
-                    _ => XP_LINK_CFG0_MAX_RATE_GEN1,
-                };
-                let _ = io.write32(
-                    NV_XP_PL_LINK_CONFIG_0,
-                    (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | sync_rate,
-                );
+                if (cur_cfg0 >> 20) != 0xbad && cur_cfg0 != u32::MAX {
+                    let sync_rate = match last_speed {
+                        PcieSpeed::Gen2 => XP_LINK_CFG0_MAX_RATE_GEN2,
+                        PcieSpeed::Gen3 => XP_LINK_CFG0_MAX_RATE_GEN3,
+                        _ => XP_LINK_CFG0_MAX_RATE_GEN1,
+                    };
+                    let _ = io.write32(
+                        NV_XP_PL_LINK_CONFIG_0,
+                        (cur_cfg0 & !XP_LINK_CFG0_MAX_RATE_MASK) | sync_rate,
+                    );
+                }
             }
             Err(NvStatus(0xffff))
         })();
 
-        // Always restore `0x8b8c0` (`0x10718d..0x1071a0`).
-        let _ = io.write32(NV_XP_SPEED_CHANGE_GATE, orig_gate);
-        res
+        // Always restore `0x8b8c0` (`0x10718d..0x1071a0`), surfacing restore failure
+        // when the transition itself succeeded and preserving the primary error otherwise.
+        let restore_res = io.write32(NV_XP_SPEED_CHANGE_GATE, orig_gate);
+        match (res, restore_res) {
+            (Ok(speeds), Ok(())) => Ok(speeds),
+            (Ok(_), Err(restore_err)) => Err(restore_err),
+            (Err(primary_err), _) => Err(primary_err),
+        }
     }
 
     /// Configures PCIe ASPM mode while respecting `RMDisableGpuASPMFlags` and `RMAspmL1War3729821`.
@@ -972,5 +980,102 @@ mod tests {
         assert!(regs.saw_gate_set);
         assert!(regs.saw_trigger);
         assert_eq!(regs.gate, 0x0000_0010); // gate restored unconditionally
+    }
+
+    #[test]
+    fn change_bus_speed_xp_surfaces_gate_restore_error_and_skips_ff_recovery_write() {
+        struct GateRestoreFailRegs {
+            lcs: u32,
+            gate: u32,
+            cfg0: u32,
+            gate_writes: u32,
+        }
+        impl RegisterIo for GateRestoreFailRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XP_SPEED_CHANGE_GATE => self.gate,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XP_SPEED_CHANGE_GATE => {
+                        self.gate_writes += 1;
+                        if self.gate_writes == 2 {
+                            return Err(NvStatus(0x56));
+                        }
+                        self.gate = value;
+                    }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & XP_LINK_CFG0_DIRECTIVE_MASK)
+                            == XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED
+                        {
+                            self.cfg0 = value & !XP_LINK_CFG0_BUSY_MASK;
+                            self.lcs = (8 << 20) | (3 << 16);
+                        } else {
+                            self.cfg0 = value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut regs = GateRestoreFailRegs {
+            lcs: (8 << 20) | (1 << 16),
+            gate: 0x10,
+            cfg0: XP_LINK_CFG0_MAX_RATE_GEN1 | (4 << 20),
+            gate_writes: 0,
+        };
+        let bif = PcieBifState::new(PcieSpeed::Gen3);
+        assert_eq!(
+            bif.change_bus_speed_xp(&mut regs, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0x56))
+        );
+
+        // If `0x8c040` reads `0xffff_ffff` after failed retries, no corrupt recovery write occurs.
+        struct BadRecoveryRegs {
+            cfg0_writes: u32,
+            triggered: bool,
+        }
+        impl RegisterIo for BadRecoveryRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => (8 << 20) | (1 << 16),
+                    NV_XP_SPEED_CHANGE_GATE => 0x10,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if self.triggered {
+                            u32::MAX
+                        } else {
+                            4 << 20
+                        }
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    if (value & XP_LINK_CFG0_DIRECTIVE_MASK) == XP_LINK_CFG0_DIRECTIVE_CHANGE_SPEED
+                    {
+                        self.triggered = true;
+                    } else if self.triggered {
+                        // Must never issue a recovery write based on `0xffff_ffff`.
+                        self.cfg0_writes += 1;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut bad = BadRecoveryRegs {
+            cfg0_writes: 0,
+            triggered: false,
+        };
+        assert_eq!(
+            bif.change_bus_speed_xp(&mut bad, PcieSpeed::Gen3, |_| {}),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(bad.cfg0_writes, 0);
     }
 }
