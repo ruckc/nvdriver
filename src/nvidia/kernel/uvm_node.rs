@@ -197,6 +197,9 @@ struct SysmemPageTree {
     /// `Some(false)` with 64 KiB (`0x100c80` bit 0): two levels, the dual-PDE directory (level 0) and 4 KiB page
     /// tables (level 1) under the small half of its PDEs.
     v1: Option<bool>,
+    /// d1209-bp: per root PDE, the `pages` index of its 8 KiB big (128 KiB) page table, 0 for none; null until the
+    /// first big PTE.
+    v1_big: *mut u32,
     globals_mapped: bool,
     hold: TreeHold,
     token: u64,
@@ -224,6 +227,9 @@ struct SysmemPageTree {
     quarantine_unset_pending: bool,
 }
 
+/// d1209-bp: big PTEs logged since module load (tag 0x4e), capped at 64.
+static V1_BIG_LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl SysmemPageTree {
     const fn new() -> Self {
         Self {
@@ -231,6 +237,7 @@ impl SysmemPageTree {
             v3: false,
             gsp_backed: false,
             v1: None,
+            v1_big: ptr::null_mut(),
             globals_mapped: false,
             hold: TreeHold::Normal,
             token: 0,
@@ -358,6 +365,8 @@ impl SysmemPageTree {
     /// NVD-18: bytes of a Maxwell table at `level` (`allocation_size_maxwell_*`); 0 (one 4 KiB page) otherwise.
     fn table_bytes(&self, level: u8) -> u32 {
         match self.v1 {
+            // d1209-bp: level 2 is a big page table (1024 128 KiB PTEs per PDE)
+            Some(big_128k) if level == 2 => 8u32 << mmu_v1::index_bits(1, mmu_v1::PAGE_128K, big_128k),
             Some(big_128k) => 8u32 << mmu_v1::index_bits(u32::from(level.min(1)), mmu_v1::PAGE_4K, big_128k),
             None => 0,
         }
@@ -421,6 +430,8 @@ impl SysmemPageTree {
             Self::release_page(dev, page);
         }
         self.pages.clear_and_free();
+        free_children(self.v1_big);
+        self.v1_big = ptr::null_mut();
         for mapping in self.semaphore_pools.iter().flatten() {
             let pool = &mut pools.pools.as_mut_slice()[mapping.pool];
             pool.tree_refs -= 1;
@@ -678,9 +689,10 @@ impl SysmemPageTree {
             return None;
         }
         if self.v1.is_some() {
-            // NVD-18: the small half of a Maxwell dual PDE, big half invalid, SIZE_FULL (`make_pde_maxwell`)
+            // NVD-18: the small half of a Maxwell dual PDE, SIZE_FULL (`make_pde_maxwell`); d1209-bp: the big half kept
             let child_phys = self.pages.as_slice()[child].phys;
-            let pde = mmu_v1::make_pde(None, Some((child_phys, false)));
+            let big = self.v1_big_child(slot).map(|i| (self.pages.as_slice()[i].phys, false));
+            let pde = mmu_v1::make_pde(big, Some((child_phys, false)));
             self.write64(parent, u32::from(slot) * 8, pde);
             unsafe {
                 nv_rs_nvd9_log(
@@ -754,6 +766,85 @@ impl SysmemPageTree {
         self.unmapped
             .iter()
             .position(|r| r.p0 as usize == p0 && r.slot == slot)
+    }
+
+    /// d1209-bp: the big page table under root PDE `slot`, if any.
+    fn v1_big_child(&self, slot: u16) -> Option<usize> {
+        if self.v1_big.is_null() || self.v1.is_none() {
+            return None;
+        }
+        if usize::from(slot) >= self.child_slots(0) {
+            return None;
+        }
+        let i = unsafe { *self.v1_big.add(usize::from(slot)) } as usize;
+        (i != 0 && i < self.pages.len()).then_some(i)
+    }
+
+    /// d1209-bp: the big page table under root PDE `slot`, allocated and linked (both PDE halves) if missing.
+    fn v1_big_or_alloc(&mut self, slot: u16) -> Option<usize> {
+        if let Some(i) = self.v1_big_child(slot) {
+            return Some(i);
+        }
+        let n = self.child_slots(0);
+        if usize::from(slot) >= n {
+            return None;
+        }
+        if self.v1_big.is_null() {
+            let a = unsafe { nv_rs_uvm_kvzalloc(n * mem::size_of::<u32>()) }.cast::<u32>();
+            if a.is_null() {
+                return None;
+            }
+            self.v1_big = a;
+        }
+        let big = self.alloc_page(2)?;
+        // `alloc_page` keeps every index below u32::MAX
+        unsafe { *self.v1_big.add(usize::from(slot)) = big as u32 };
+        let big_phys = self.pages.as_slice()[big].phys;
+        let small = self.find_child(0, slot).map(|i| (self.pages.as_slice()[i].phys, false));
+        let pde = mmu_v1::make_pde(Some((big_phys, false)), small);
+        self.write64(0, u32::from(slot) * 8, pde);
+        unsafe {
+            nv_rs_nvd9_log(0x4d, u32::from(slot), (big_phys >> 32) as u32, big_phys as u32, (pde >> 32) as u32);
+        }
+        Some(big)
+    }
+
+    /// d1209-bp: one 128 KiB PTE from the version-2 `pte` of its first 4 KiB page. False (nothing written) when the
+    /// tree is not Maxwell with 128 KiB big pages, `va` is not 128 KiB-aligned, or any of the 32 small PTEs under it is
+    /// set: the caller then maps 4 KiB pages.
+    fn write_pte_v1_big(&mut self, va: u64, pte: u64) -> bool {
+        if !self.active
+            || self.v1 != Some(true)
+            || va & (mmu_v1::PAGE_128K - 1) != 0
+            || va >> mmu_v1::NUM_VA_BITS != 0
+        {
+            return false;
+        }
+        let Some(v1) = v1_pte_from_v2(pte) else {
+            return false;
+        };
+        let (pde, ip) = v1_indices(va, true);
+        if let Some(pt) = self.find_child(0, pde) {
+            let page = self.pages.as_slice()[pt];
+            // a Maxwell small table is one coherent allocation of `page.bytes` (`read64` bounds a 4 KiB page)
+            if page.cpu.is_null() || (u64::from(ip) + 32) * 8 > u64::from(page.bytes) {
+                return false;
+            }
+            for k in 0..32u32 {
+                if unsafe { ptr::read_volatile(page.cpu.cast::<u64>().add((ip + k) as usize)) } != 0 {
+                    return false;
+                }
+            }
+        }
+        let Some(bt) = self.v1_big_or_alloc(pde) else {
+            return false;
+        };
+        self.write64(bt, (((va >> 17) & 0x3ff) as u32) * 8, v1);
+        // the first 64 big PTEs since load (module-wide, so the tree struct stays small enough to be built without memset)
+        if V1_BIG_LOGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 64 {
+            unsafe { nv_rs_nvd9_log(0x4e, (va >> 32) as u32, va as u32, (v1 >> 32) as u32, v1 as u32) };
+        }
+        true
     }
 
     /// NVD-18: one 4 KiB PTE in the Maxwell tree, from the version-2 `pte` the callers build.
@@ -873,6 +964,10 @@ impl SysmemPageTree {
             if let Some(pt) = self.find_child(0, pde) {
                 self.write64(pt, ip * 8, 0);
             }
+            // d1209-bp: and the big PTE over it (callers unmap whole ranges, so the whole 128 KiB goes)
+            if let Some(bt) = self.v1_big_child(pde) {
+                self.write64(bt, (((va >> 17) & 0x3ff) as u32) * 8, 0);
+            }
             return;
         }
         let (_, _, _, i0, ip) = self.indices(va);
@@ -895,7 +990,8 @@ impl SysmemPageTree {
                 if va >> mmu_v1::NUM_VA_BITS != 0 {
                     break;
                 }
-                if self.find_child(0, v1_indices(va, big_128k).0).is_none() {
+                let slot = v1_indices(va, big_128k).0;
+                if self.find_child(0, slot).is_none() && self.v1_big_child(slot).is_none() {
                     cur = ((va | (span - 1)) + 1) - base;
                     continue;
                 }
@@ -1853,6 +1949,20 @@ impl Backend for KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
+                            // d1209-bp: Maxwell 128 KiB big page for an aligned local-VRAM run
+                            if !is_peer_vram
+                                && tree.v1 == Some(true)
+                                && (va & (mmu_v1::PAGE_128K - 1)) == 0
+                                && (phys & (mmu_v1::PAGE_128K - 1)) == 0
+                                && (seg_len - seg_off) >= mmu_v1::PAGE_128K
+                            {
+                                let pte = mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind);
+                                if tree.write_pte_v1_big(va, pte) {
+                                    seg_off += mmu_v1::PAGE_128K;
+                                    mapped_bytes = mapped_bytes.saturating_add(mmu_v1::PAGE_128K);
+                                    continue;
+                                }
+                            }
                             if (va & (PAGE_2M - 1)) == 0
                                 && (phys & (PAGE_2M - 1)) == 0
                                 && (seg_len - seg_off) >= PAGE_2M
@@ -3022,22 +3132,6 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
-        // NVD-20b: log a failing UVM call
-        {
-            let word = |o: usize| -> u32 {
-                if o + 4 <= length {
-                    u32::from_le_bytes([slice[o], slice[o + 1], slice[o + 2], slice[o + 3]])
-                } else {
-                    0
-                }
-            };
-            let mut off = 0usize;
-            let st = if nv_rs_uvm_route_status_offset(command, &mut off) == 0 { word(off) } else { 0 };
-            if rc != 0 || st != 0 {
-                nv_rs_nvd9_log(0x4d, command, rc as u32, st, word(0));
-                nv_rs_nvd9_log(0x4e, word(4), word(8), word(12), word(16));
-            }
-        }
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
