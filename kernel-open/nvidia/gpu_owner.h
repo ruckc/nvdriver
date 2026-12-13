@@ -127,5 +127,6 @@ void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u
 bool nv_rs_gm107_p0_boost(void);
 u32 nv_rs_pci_subsystem_id(struct nv_rs_pci *pci);
 void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 offset, u32 value);
+void nv_rs_gm107_thermal_log(struct nv_rs_pci *pci, u32 held, u32 celsius);
 void nv_rs_gm107_pcie_log(struct nv_rs_pci *pci, u32 attempted, u32 before, u32 target, u32 after);
 #endif

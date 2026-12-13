@@ -62,6 +62,7 @@ unsafe extern "C" {
         offset: u32,
         value: u32,
     );
+    fn nv_rs_gm107_thermal_log(pci: *mut core::ffi::c_void, held: u32, celsius: u32);
     fn nv_rs_gm107_pcie_log(
         pci: *mut core::ffi::c_void,
         attempted: u32,
@@ -3261,7 +3262,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
-                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    2 => {
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+                        park_err = gm107_boost_thermal(lease, &mut gm107_boost);
+                    }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
                         if rc < 0 {
@@ -3398,6 +3402,59 @@ impl nv_rs_core::gpu::registers::RegisterIo for Gm107ClockIo<'_> {
             _ => Err(nv_rs_abi::NvStatus(0xffff)),
         }
     }
+}
+
+/// The GM107 boost's thermal hold (`Attachment::thermal_tick`), on the runtime thread's 5 Hz
+/// park wake. Reads the control temperature (`NvTemp::from_control_sensors`: GM107 has no
+/// `0x20460`, so `0x20400`) and lets the attachment restore or boost again. Does nothing,
+/// without a register read, unless the session is boosted or held. A removed or revoked
+/// device is left to the end of the session. Returns `-EIO` when the outcome leaves the clock
+/// state unconfirmed, which ends the session like a failed boost.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm107_boost_thermal(
+    lease: &GpuLease,
+    attachment: &mut nv_rs_core::gpu::gm107_p0_attach::Attachment,
+) -> Option<i32> {
+    use nv_rs_core::gpu::gm107_p0_attach::State;
+    if attachment.state() != State::Boosted && !attachment.held() {
+        return None;
+    }
+    let pci = lease.pci_token();
+    if unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) } {
+        return None;
+    }
+    let Ok((device, mut guard)) = lease
+        .device()
+        .and_then(|device| unsafe { lease.lock_register_io() }.map(|guard| (device, guard)))
+    else {
+        return None;
+    };
+    let mut io = Gm107ClockIo {
+        pci,
+        _locked: &mut guard,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+    let temp = match (
+        io.read32(nv_rs_core::gpu::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE),
+        io.read32(nv_rs_core::gpu::gv100_p0_boost::THERM_TEMP_C),
+    ) {
+        (Ok(tsense), Ok(i2cs)) => {
+            nv_rs_core::gpu::thermal_power::NvTemp::from_control_sensors(tsense, i2cs)
+        }
+        _ => None,
+    };
+    // The identity comes from the PCI device behind the register backend.
+    let subsystem = unsafe { nv_rs_pci_subsystem_id(pci) };
+    let entering = attachment.state() == State::Boosted;
+    if attachment.thermal_tick(&mut io, temp, device, subsystem, |us| unsafe {
+        nv_rs_os_busy_us(us)
+    }) {
+        let celsius = temp.map_or(0, |t| t.whole_celsius().max(0) as u32);
+        unsafe { nv_rs_gm107_thermal_log(pci, entering as u32, celsius) };
+        gm107_boost_report(pci, attachment.state(), attachment.cause());
+    }
+    attachment.state().is_failure().then_some(-5)
 }
 
 /// One restore of the session's saved GM107 entry state, bounded by the library's polls. A

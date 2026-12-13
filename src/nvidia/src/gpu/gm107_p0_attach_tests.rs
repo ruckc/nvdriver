@@ -1,7 +1,10 @@
 // Session attachment (`gm107_p0_attach`), on the register mock of the transition tests.
 
 use super::*;
-use crate::gpu::gm107_p0_attach::{cause_words, verify_unconfirmed, Attachment, State};
+use crate::gpu::gm107_p0_attach::{
+    cause_words, verify_unconfirmed, Attachment, State, THERMAL_HOLD_ENTER_C, THERMAL_HOLD_EXIT_C,
+};
+use crate::gpu::thermal_power::NvTemp;
 
 const DEVICE: u16 = 0x1380;
 const SUBSYSTEM: u32 = 0x3751_3842;
@@ -302,4 +305,82 @@ fn after_a_verified_check_a_session_boosts_and_restores_as_usual() {
     assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
     assert_fallback(&io);
     assert!(!attachment.ends_unconfirmed());
+}
+
+fn tick(io: &mut Io, attachment: &mut Attachment, celsius: Option<i32>) -> bool {
+    attachment.thermal_tick(
+        io,
+        celsius.map(NvTemp::from_celsius),
+        DEVICE,
+        SUBSYSTEM,
+        |_| {},
+    )
+}
+
+#[test]
+fn the_thermal_hold_restores_when_hot_and_boosts_again_when_cool() {
+    let (clean, _) = clean_restore();
+    let clean: Vec<_> = clean.into_iter().map(|(_, write)| write).collect();
+    let (mut io, mut attachment) = boosted_session();
+    // Below the hold, or without a usable reading: nothing.
+    for celsius in [None, Some(THERMAL_HOLD_ENTER_C - 1)] {
+        assert!(!tick(&mut io, &mut attachment, celsius));
+    }
+    assert!(io.events.is_empty());
+    // Hot: the session's own restore, exactly as at the end of a session.
+    assert!(tick(&mut io, &mut attachment, Some(THERMAL_HOLD_ENTER_C)));
+    assert_eq!(attachment.state(), State::Restored);
+    assert!(attachment.held());
+    assert_eq!(writes(&io), clean);
+    assert_fallback(&io);
+    io.events.clear();
+    // Between the two thresholds, or hot again: held, nothing written.
+    for celsius in [THERMAL_HOLD_EXIT_C + 1, THERMAL_HOLD_ENTER_C + 4] {
+        assert!(!tick(&mut io, &mut attachment, Some(celsius)));
+    }
+    assert!(io.events.is_empty());
+    // Cool: boosted again, with the entry state saved for the next restore.
+    assert!(tick(&mut io, &mut attachment, Some(THERMAL_HOLD_EXIT_C)));
+    assert_eq!(attachment.state(), State::Boosted);
+    assert!(!attachment.held());
+    assert!(attachment.restore_due());
+    assert_eq!(io.regs[&PWM_DUTY], BOOST_DUTY);
+    // A boosted session below the hold is left alone; the end of the session restores.
+    io.events.clear();
+    assert!(!tick(&mut io, &mut attachment, Some(THERMAL_HOLD_EXIT_C)));
+    assert!(io.events.is_empty());
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::Restored);
+    assert_fallback(&io);
+}
+
+#[test]
+fn a_failed_thermal_restore_ends_the_hold_like_a_failed_session_restore() {
+    let (mut io, mut attachment) = boosted_session();
+    io.drop_write = Some((MUX, 1));
+    assert!(tick(&mut io, &mut attachment, Some(THERMAL_HOLD_ENTER_C)));
+    assert_eq!(attachment.state(), State::RestoreFailed);
+    assert!(attachment.state().is_failure());
+    assert!(!attachment.held());
+    assert!(attachment.ends_unconfirmed());
+    io.drop_write = None;
+    io.events.clear();
+    // Neither a cool reading nor the end of the session writes again.
+    assert!(!tick(&mut io, &mut attachment, Some(20)));
+    assert_eq!(attachment.stop(&mut io, |_| {}), State::RestoreFailed);
+    assert!(io.events.is_empty());
+}
+
+#[test]
+fn sessions_that_never_boosted_ignore_the_temperature() {
+    let mut io = Io::default();
+    for mut attachment in [Attachment::new(false), {
+        let mut refused = Attachment::new(true);
+        refused.start(&mut io, 0x1380, 0x3751_1043, |_| {});
+        refused
+    }] {
+        for celsius in [Some(120), Some(20)] {
+            assert!(!tick(&mut io, &mut attachment, celsius));
+        }
+    }
+    assert!(io.events.is_empty());
 }

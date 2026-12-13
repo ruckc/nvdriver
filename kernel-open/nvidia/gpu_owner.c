@@ -672,6 +672,16 @@ void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 of
                  "GM107 P0 boost: %s (state %u, cause %u, register 0x%06x, value 0x%08x)\n",
                  text, state, kind, offset, value);
 }
+/* The GM107 boost's thermal hold (gm107_p0_attach thermal_tick): held = 1 when the session
+ * runs its restore for temperature, 0 when it boosts again. The outcome follows in the boost
+ * log line. */
+void nv_rs_gm107_thermal_log(struct nv_rs_pci *pci, u32 held, u32 celsius)
+{
+    if (!pci)
+        return;
+    dev_info(nv_rs_pci_device(pci), "GM107 P0 boost: thermal hold %s at %u C\n",
+             held ? "entered, restoring the entry clocks" : "left, boosting again", celsius);
+}
 /* The opt-in PCIe speed change run after a confirmed GM107 boost (force_pcie_gen). Speeds are
  * PCIe generations (before is read ahead of the override); attempted = 0 means the override did not run. */
 void nv_rs_gm107_pcie_log(struct nv_rs_pci *pci, u32 attempted, u32 before, u32 target, u32 after)

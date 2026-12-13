@@ -1,5 +1,6 @@
 //! Session attachment of the GM107 graphics clock boost (`gm107_p0_boost`): at most one boost
-//! when a runtime session starts and at most one restore when it ends.
+//! when a runtime session starts and at most one restore when it ends, plus the thermal hold
+//! below.
 //!
 //! This module decides only when the two library calls run and records what they reported.
 //! The board rule, the entry-state admission and the read-back checks stay in
@@ -33,6 +34,14 @@
 //! (parameter off, or a direct diagnostic open by the owner). Only `enabled` decides whether
 //! a session may start a new boost.
 //!
+//! Thermal hold (`thermal_tick`): a safety net of this driver, not a policy derived from stock.
+//! The boost has no other thermal limit, and a laptop board heats steadily under it (M2000M:
+//! 93 C within three minutes of training, rising). At `THERMAL_HOLD_ENTER_C` (the GPU target
+//! temperature stock reports for the M2000M) a boosted session runs its restore early; at
+//! `THERMAL_HOLD_EXIT_C` it boosts again through the same library calls. A restore or boost
+//! that is not confirmed ends the hold like any other failure of the session. GV100's boost
+//! has the same kind of guard (`thermal_tick_gv100_p0`).
+//!
 //! Limits: the caller's record exists only in memory. It is lost when the device's driver
 //! state is freed (device removal, module unload), on a surprise removal, and on host power
 //! loss or panic; losing the record does not restore or verify the hardware. A session that
@@ -43,6 +52,12 @@ use super::gm107_p0_boost::{
     SavedGraphicsClock,
 };
 use super::registers::RegisterIo;
+use super::thermal_power::NvTemp;
+
+/// A boosted session restores its entry state at this temperature (whole degrees C).
+pub const THERMAL_HOLD_ENTER_C: i32 = 92;
+/// A session held for temperature boosts again at or below this temperature.
+pub const THERMAL_HOLD_EXIT_C: i32 = 85;
 
 /// What the attachment last did. The discriminants index the state names of
 /// `nv_rs_gm107_p0_boost_log` (`kernel-open/nvidia/gpu_owner.c`).
@@ -99,6 +114,8 @@ pub struct Attachment {
     started: bool,
     /// A restore failed or was given up in this session: no further attempt.
     spent: bool,
+    /// The thermal hold restored the entry state; `thermal_tick` boosts again once cool.
+    held: bool,
 }
 
 impl Attachment {
@@ -110,6 +127,7 @@ impl Attachment {
             cause: None,
             started: false,
             spent: false,
+            held: false,
         }
     }
 
@@ -204,6 +222,39 @@ impl Attachment {
             }
         }
         self.state
+    }
+
+    /// One thermal-hold decision for a reading of the device behind `io` (`None`: no usable
+    /// reading, nothing happens). A boosted session at `THERMAL_HOLD_ENTER_C` or above runs its
+    /// restore; a held session at `THERMAL_HOLD_EXIT_C` or below runs the boost again. Returns
+    /// true when either ran: the new `state` and `cause` then report its outcome.
+    pub fn thermal_tick(
+        &mut self,
+        io: &mut impl RegisterIo,
+        temp: Option<NvTemp>,
+        device_id: u16,
+        subsystem_id: u32,
+        delay_us: impl FnMut(u32),
+    ) -> bool {
+        let Some(celsius) = temp.map(NvTemp::whole_celsius) else {
+            return false;
+        };
+        if self.state == State::Boosted && celsius >= THERMAL_HOLD_ENTER_C {
+            self.held = self.stop(io, delay_us) == State::Restored;
+            return true;
+        }
+        if self.held && self.state == State::Restored && celsius <= THERMAL_HOLD_EXIT_C {
+            self.held = false;
+            self.started = false;
+            self.start(io, device_id, subsystem_id, delay_us);
+            return true;
+        }
+        false
+    }
+
+    /// The thermal hold has restored the entry state and waits to boost again.
+    pub const fn held(&self) -> bool {
+        self.held
     }
 
     /// The registers cannot be reached (device removed, bus lost, access revoked). A due
