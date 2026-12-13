@@ -322,10 +322,12 @@ fn the_thermal_hold_restores_when_hot_and_boosts_again_when_cool() {
     let (clean, _) = clean_restore();
     let clean: Vec<_> = clean.into_iter().map(|(_, write)| write).collect();
     let (mut io, mut attachment) = boosted_session();
-    // Below the hold, or without a usable reading: nothing.
-    for celsius in [None, Some(THERMAL_HOLD_ENTER_C - 1)] {
-        assert!(!tick(&mut io, &mut attachment, celsius));
-    }
+    // Below the hold: nothing.
+    assert!(!tick(
+        &mut io,
+        &mut attachment,
+        Some(THERMAL_HOLD_ENTER_C - 1)
+    ));
     assert!(io.events.is_empty());
     // Hot: the session's own restore, exactly as at the end of a session.
     assert!(tick(&mut io, &mut attachment, Some(THERMAL_HOLD_ENTER_C)));
@@ -334,9 +336,13 @@ fn the_thermal_hold_restores_when_hot_and_boosts_again_when_cool() {
     assert_eq!(writes(&io), clean);
     assert_fallback(&io);
     io.events.clear();
-    // Between the two thresholds, or hot again: held, nothing written.
-    for celsius in [THERMAL_HOLD_EXIT_C + 1, THERMAL_HOLD_ENTER_C + 4] {
-        assert!(!tick(&mut io, &mut attachment, Some(celsius)));
+    // Between the two thresholds, hot again, or no reading: held, nothing written.
+    for celsius in [
+        Some(THERMAL_HOLD_EXIT_C + 1),
+        Some(THERMAL_HOLD_ENTER_C + 4),
+        None,
+    ] {
+        assert!(!tick(&mut io, &mut attachment, celsius));
     }
     assert!(io.events.is_empty());
     // Cool: boosted again, with the entry state saved for the next restore.
@@ -383,4 +389,13 @@ fn sessions_that_never_boosted_ignore_the_temperature() {
         }
     }
     assert!(io.events.is_empty());
+}
+
+#[test]
+fn a_boosted_session_without_a_reading_is_treated_as_hot() {
+    let (mut io, mut attachment) = boosted_session();
+    assert!(tick(&mut io, &mut attachment, None));
+    assert_eq!(attachment.state(), State::Restored);
+    assert!(attachment.held());
+    assert_fallback(&io);
 }

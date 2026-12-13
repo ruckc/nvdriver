@@ -1095,7 +1095,7 @@ fn m2000m_admits_its_idle_duty_range_and_restores_the_entry_duty() {
     assert_eq!(io.regs[&PWM_DUTY], 0x4c);
     restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
     assert_eq!(io.regs[&PWM_DUTY], 0x32);
-    for duty in [0x2f, 0x37, 0x4c] {
+    for duty in [0x31, 0x35, 0x4c] {
         let mut io = m2000m_io();
         io.regs.insert(PWM_DUTY, duty);
         assert_eq!(

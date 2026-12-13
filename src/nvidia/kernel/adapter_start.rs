@@ -3264,7 +3264,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     1 => nv_rs_runtime_gr_reset_complete(pci, -95),
                     2 => {
                         crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
-                        park_err = gm107_boost_thermal(lease, &mut gm107_boost);
+                        gm107_boost_thermal(lease, &mut gm107_boost);
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -3408,27 +3408,31 @@ impl nv_rs_core::gpu::registers::RegisterIo for Gm107ClockIo<'_> {
 /// park wake. Reads the control temperature (`NvTemp::from_control_sensors`: GM107 has no
 /// `0x20460`, so `0x20400`) and lets the attachment restore or boost again. Does nothing,
 /// without a register read, unless the session is boosted or held. A removed or revoked
-/// device is left to the end of the session. Returns `-EIO` when the outcome leaves the clock
-/// state unconfirmed, which ends the session like a failed boost.
+/// device is left to the end of the session.
+///
+/// It never ends the session. This runs on the park timeout wake, where the runtime thread has
+/// released the RM API lock (only the stop path takes it again), and clients may be attached.
+/// An unconfirmed outcome is logged and leaves the attachment in its failure state: no further
+/// hold transition runs, and the end of the session records it for `gm107_boost_precheck`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gm107_boost_thermal(
     lease: &GpuLease,
     attachment: &mut nv_rs_core::gpu::gm107_p0_attach::Attachment,
-) -> Option<i32> {
+) {
     use nv_rs_core::gpu::gm107_p0_attach::State;
     if attachment.state() != State::Boosted && !attachment.held() {
-        return None;
+        return;
     }
     let pci = lease.pci_token();
     if unsafe { nv_rs_pci_is_removed(pci) || crate::pci::nv_rs_pci_is_suspend_dma_revoked(pci) } {
-        return None;
+        return;
     }
     let Ok((device, mut guard)) = lease
         .device()
         .and_then(|device| unsafe { lease.lock_register_io() }.map(|guard| (device, guard)))
     else {
-        return None;
+        return;
     };
     let mut io = Gm107ClockIo {
         pci,
@@ -3454,7 +3458,6 @@ fn gm107_boost_thermal(
         unsafe { nv_rs_gm107_thermal_log(pci, entering as u32, celsius) };
         gm107_boost_report(pci, attachment.state(), attachment.cause());
     }
-    attachment.state().is_failure().then_some(-5)
 }
 
 /// One restore of the session's saved GM107 entry state, bounded by the library's polls. A

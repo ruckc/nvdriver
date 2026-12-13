@@ -38,9 +38,19 @@
 //! The boost has no other thermal limit, and a laptop board heats steadily under it (M2000M:
 //! 93 C within three minutes of training, rising). At `THERMAL_HOLD_ENTER_C` (the GPU target
 //! temperature stock reports for the M2000M) a boosted session runs its restore early; at
-//! `THERMAL_HOLD_EXIT_C` it boosts again through the same library calls. A restore or boost
-//! that is not confirmed ends the hold like any other failure of the session. GV100's boost
-//! has the same kind of guard (`thermal_tick_gv100_p0`).
+//! `THERMAL_HOLD_EXIT_C` it boosts again through the same library calls. A boosted session
+//! without a usable reading is treated as hot. A restore or boost that is not confirmed leaves
+//! the attachment in its failure state: no further hold transition, and the end of the session
+//! handles it like any other failure. The hold never ends the session itself.
+//!
+//! Sources of the limits: 92 C is the "GPU Target Temperature" stock 580.196.07 reports for the
+//! Quadro M2000M (`nvidia-smi -q -d TEMPERATURE`, [O]); 85 C is a hysteresis of this driver. Both
+//! apply to every board in the profile table.
+//!
+//! Known difference between restore and entry: a restore under the hold returns to the entry
+//! state of the latest admission (the voltage duty read then), which on the M2000M can differ
+//! from the first one in the GPC PLL control bit the profile does not compare
+//! (`gpc_pll_entry_mask`).
 //!
 //! Limits: the caller's record exists only in memory. It is lost when the device's driver
 //! state is freed (device removal, module unload), on a surprise removal, and on host power
@@ -224,10 +234,10 @@ impl Attachment {
         self.state
     }
 
-    /// One thermal-hold decision for a reading of the device behind `io` (`None`: no usable
-    /// reading, nothing happens). A boosted session at `THERMAL_HOLD_ENTER_C` or above runs its
-    /// restore; a held session at `THERMAL_HOLD_EXIT_C` or below runs the boost again. Returns
-    /// true when either ran: the new `state` and `cause` then report its outcome.
+    /// One thermal-hold decision for a reading of the device behind `io`. A boosted session at
+    /// `THERMAL_HOLD_ENTER_C` or above, or without a usable reading (`None`), runs its restore;
+    /// a held session with a reading at `THERMAL_HOLD_EXIT_C` or below runs the boost again.
+    /// Returns true when either ran: the new `state` and `cause` then report its outcome.
     pub fn thermal_tick(
         &mut self,
         io: &mut impl RegisterIo,
@@ -236,14 +246,15 @@ impl Attachment {
         subsystem_id: u32,
         delay_us: impl FnMut(u32),
     ) -> bool {
-        let Some(celsius) = temp.map(NvTemp::whole_celsius) else {
-            return false;
-        };
-        if self.state == State::Boosted && celsius >= THERMAL_HOLD_ENTER_C {
+        let celsius = temp.map(NvTemp::whole_celsius);
+        if self.state == State::Boosted && celsius.is_none_or(|c| c >= THERMAL_HOLD_ENTER_C) {
             self.held = self.stop(io, delay_us) == State::Restored;
             return true;
         }
-        if self.held && self.state == State::Restored && celsius <= THERMAL_HOLD_EXIT_C {
+        if self.held
+            && self.state == State::Restored
+            && celsius.is_some_and(|c| c <= THERMAL_HOLD_EXIT_C)
+        {
             self.held = false;
             self.started = false;
             self.start(io, device_id, subsystem_id, delay_us);

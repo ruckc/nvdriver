@@ -37,8 +37,9 @@ const GPC_COMPLETION: u32 = 0x1328a0;
 const UPDATE_SETUP: u32 = 1 << 22;
 const UPDATE_TRIGGER: u32 = 1 << 31;
 const UPDATE_DONE: u32 = 1 << 24;
-/// The entry coefficients (`0x137004`) seen and qualified on this board (#1183, #1201): latched
-/// N 0x12 or 0x14, M = 8, P = 2, nothing else set.
+/// The entry coefficients (`0x137004`) seen and qualified (#1183, #1201): latched N 0x12 or
+/// 0x14, M = 8, P = 2, nothing else set. GTX 750 Ti: both observed. Quadro M2000M: only 0x21408
+/// observed ([O], read-only under nvidia_rs); 0x21208 is admitted for it from the 750 Ti.
 const QUALIFIED_ENTRY_COEFF: [u32; 2] = [0x21208, 0x21408];
 const DETECTOR_WRITE_ENABLE: u32 = 1 << 7;
 const GPC_REF_SOURCE: u32 = 0x137120;
@@ -101,8 +102,10 @@ struct Board {
     /// Signed SDM byte: staged in bits 15:8, then committed in both bytes.
     gpc_sdm: u32,
     gpc_pll_entry: u32,
-    /// Bits of the GPC PLL control compared at admission. The M2000M enters with bit 4 set
-    /// after a stock-prepared boot and leaves a restore with it clear; both are admitted.
+    /// Bits of the GPC PLL control compared at admission. Known difference between restore and
+    /// entry: the M2000M enters with bit 4 set after a stock-prepared boot ([O], 0x10010) and a
+    /// restore leaves it clear (0x10000); the mask admits both so a restored board can boost
+    /// again, and the restore does not claim to return that bit.
     gpc_pll_entry_mask: u32,
     /// The GPC fallback divider (`0x1371d0`) and the hub fallback dividers, unchanged by the
     /// transition.
@@ -144,8 +147,9 @@ const BOARDS: [Board; 2] = [
         device_id: 0x13b0,
         subsystem_id: 0x06d9_1028,
         // Seen at entry after stock-prepared boots: 0x32, 0x34 (idle duty left by stock).
-        boot_duty_min: 0x30,
-        boot_duty_max: 0x36,
+        // Entry duties observed across boots under nvidia_rs after stock prep ([O]): 0x32, 0x34.
+        boot_duty_min: 0x32,
+        boot_duty_max: 0x34,
         boost_duty: 0x4c,
         gpc_n: 40,
         gpc_sdm: 0xf8,
