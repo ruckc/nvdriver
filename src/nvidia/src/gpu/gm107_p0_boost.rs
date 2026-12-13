@@ -80,7 +80,7 @@ const FALLBACK_DIVIDER: u32 = 0x81200202;
 /// HUBK06 divider loses `hubk06_divider_mask`.
 // The GTX 750 Ti values under their original names, for the existing transition tests.
 #[cfg(test)]
-const BOOT_DUTY: u32 = BOARDS[0].boot_duty;
+const BOOT_DUTY: u32 = BOARDS[0].boot_duty_min;
 #[cfg(test)]
 const BOOST_DUTY: u32 = BOARDS[0].boost_duty;
 #[cfg(test)]
@@ -91,7 +91,10 @@ struct Board {
     device_id: u16,
     /// Subsystem device in bits 31:16, subsystem vendor in bits 15:0.
     subsystem_id: u32,
-    boot_duty: u32,
+    /// Admitted entry voltage duties (inclusive). The restore returns to the entry duty read at
+    /// admission.
+    boot_duty_min: u32,
+    boot_duty_max: u32,
     boost_duty: u32,
     /// Target GPC N; also the completion echo.
     gpc_n: u32,
@@ -118,7 +121,8 @@ const BOARDS: [Board; 2] = [
     Board {
         device_id: 0x1380,
         subsystem_id: 0x3751_3842,
-        boot_duty: 0x3a,
+        boot_duty_min: 0x3a,
+        boot_duty_max: 0x3a,
         boost_duty: 0x48,
         gpc_n: 36,
         gpc_sdm: 0x08,
@@ -139,7 +143,9 @@ const BOARDS: [Board; 2] = [
     Board {
         device_id: 0x13b0,
         subsystem_id: 0x06d9_1028,
-        boot_duty: 0x34,
+        // Seen at entry after stock-prepared boots: 0x32, 0x34 (idle duty left by stock).
+        boot_duty_min: 0x30,
+        boot_duty_max: 0x36,
         boost_duty: 0x4c,
         gpc_n: 40,
         gpc_sdm: 0xf8,
@@ -185,6 +191,8 @@ enum Stage {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SavedGraphicsClock {
     board: &'static Board,
+    /// The voltage duty at admission, restored last.
+    entry_duty: u32,
     hubk06_source: u32,
     hubk06_divider: u32,
     /// Entry `0x137004` and `0x137010`: the latched N/P and detector scale the stock down
@@ -309,9 +317,15 @@ fn capture(
             value: latched,
         });
     }
+    let entry_duty = read(io, PWM_DUTY)?;
+    if !(board.boot_duty_min..=board.boot_duty_max).contains(&entry_duty) {
+        return Err(ClockError::Readback {
+            offset: PWM_DUTY,
+            value: entry_duty,
+        });
+    }
     for (offset, mask, value) in [
         (PWM_PERIOD, u32::MAX, PERIOD),
-        (PWM_DUTY, u32::MAX, board.boot_duty),
         (MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0),
         (GPC_PLL, board.gpc_pll_entry_mask, board.gpc_pll_entry),
         // The stock transition (`_nv020801rm`) accepts any latched N and P, detector
@@ -362,6 +376,7 @@ fn capture(
     let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
     Ok(SavedGraphicsClock {
         board,
+        entry_duty,
         hubk06_source,
         hubk06_divider,
         entry_coeff,
@@ -760,7 +775,7 @@ fn restore_routes_and_voltage(
     check(io, HUBK07_DIVIDER, u32::MAX, saved.board.hub_divider)?;
     check(io, HUBK06_SOURCE, u32::MAX, saved.hubk06_source)?;
     check(io, HUBK06_DIVIDER, u32::MAX, saved.hubk06_divider)?;
-    set_voltage(io, saved.board.boot_duty, &mut delay_us)
+    set_voltage(io, saved.entry_duty, &mut delay_us)
 }
 
 #[cfg(test)]

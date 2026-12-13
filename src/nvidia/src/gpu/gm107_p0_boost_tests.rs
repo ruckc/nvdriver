@@ -1086,3 +1086,24 @@ fn m2000m_profile_refuses_the_750_ti_routes_and_vice_versa() {
     // Neither refusal wrote anything.
     assert!(!io.events.iter().any(|e| matches!(e, Event::Write(..))));
 }
+
+#[test]
+fn m2000m_admits_its_idle_duty_range_and_restores_the_entry_duty() {
+    let mut io = m2000m_io();
+    io.regs.insert(PWM_DUTY, 0x32);
+    let saved = boost_gm107_p0(&mut io, 0x13b0, 0x06d9_1028, |_| {}).unwrap();
+    assert_eq!(io.regs[&PWM_DUTY], 0x4c);
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    assert_eq!(io.regs[&PWM_DUTY], 0x32);
+    for duty in [0x2f, 0x37, 0x4c] {
+        let mut io = m2000m_io();
+        io.regs.insert(PWM_DUTY, duty);
+        assert_eq!(
+            boost_gm107_p0(&mut io, 0x13b0, 0x06d9_1028, |_| {}).unwrap_err(),
+            BoostError::Preflight(ClockError::Readback {
+                offset: PWM_DUTY,
+                value: duty
+            })
+        );
+    }
+}
