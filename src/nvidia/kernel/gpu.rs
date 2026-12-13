@@ -1369,6 +1369,8 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
                 self.retained_gv100_idle_pcie_gen,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gm107_p0_unconfirmed),
                 self.gm107_p0_unconfirmed,
             );
