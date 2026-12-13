@@ -1,7 +1,13 @@
-//! First GM107 graphics PLL operating point for the EVGA GTX 750 Ti
-//! (10de:1380, 3842:3751). The 2,039,000 kHz VBIOS point drives the
-//! graphics clock through a divide-by-two path. Its HUBK07 and HUBK06
-//! targets use the ROM's 92% and 90% ratios.
+//! First GM107 graphics PLL operating point, per qualified board (`BOARDS`).
+//!
+//! EVGA GTX 750 Ti (10de:1380, 3842:3751): the 2,039,000 kHz VBIOS point drives the
+//! graphics clock through a divide-by-two path. Its HUBK07 and HUBK06 targets use the
+//! ROM's 92% and 90% ratios.
+//!
+//! Dell Quadro M2000M (10de:13b0, 1028:06d9): the same transition with the board's own
+//! entry routes, its 1,137 MHz VPstate row-0 target (GPC N = 40, SDM -8) and the hub
+//! coefficients, divider field and voltage duty that stock 580 leaves on this board at that
+//! point (read-only register observation, [O]).
 //!
 //! The caller must own exclusive clock, voltage and register access from
 //! boost through restore, including against firmware and other clock owners.
@@ -19,8 +25,6 @@ const PWM_PERIOD: u32 = 0x020340;
 const PWM_DUTY: u32 = 0x020344;
 const PWM_PENDING: u32 = 1 << 31;
 const PERIOD: u32 = 96;
-const BOOT_DUTY: u32 = 0x3a;
-const BOOST_DUTY: u32 = 0x48; // 1.050 V per this board's voltage table
 const VOLTAGE_SETTLE_US: u32 = 2_000;
 
 const GPC_PLL: u32 = 0x137000;
@@ -33,7 +37,6 @@ const GPC_COMPLETION: u32 = 0x1328a0;
 const UPDATE_SETUP: u32 = 1 << 22;
 const UPDATE_TRIGGER: u32 = 1 << 31;
 const UPDATE_DONE: u32 = 1 << 24;
-const GPC_N: u32 = 36;
 /// The entry coefficients (`0x137004`) seen and qualified on this board (#1183, #1201): latched
 /// N 0x12 or 0x14, M = 8, P = 2, nothing else set.
 const QUALIFIED_ENTRY_COEFF: [u32; 2] = [0x21208, 0x21408];
@@ -71,6 +74,87 @@ const GPC_UPDATE_WAIT_US: u32 = 500;
 const GPC_ENABLE_DELAY_US: u32 = 40;
 const FALLBACK_DIVIDER: u32 = 0x81200202;
 
+/// The per-board constants of the one transition. Everything else (order, polls, checks,
+/// restore) is common. Final route values are derived from the entry values: a source gains
+/// `SOURCE_PLL` (HUBK07) or `HUBK06_SOURCE_DIVIDER | HUBK06_SOURCE_PLL` (HUBK06), and the
+/// HUBK06 divider loses `hubk06_divider_mask`.
+// The GTX 750 Ti values under their original names, for the existing transition tests.
+#[cfg(test)]
+const BOOT_DUTY: u32 = BOARDS[0].boot_duty;
+#[cfg(test)]
+const BOOST_DUTY: u32 = BOARDS[0].boost_duty;
+#[cfg(test)]
+const GPC_N: u32 = BOARDS[0].gpc_n;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Board {
+    device_id: u16,
+    /// Subsystem device in bits 31:16, subsystem vendor in bits 15:0.
+    subsystem_id: u32,
+    boot_duty: u32,
+    boost_duty: u32,
+    /// Target GPC N; also the completion echo.
+    gpc_n: u32,
+    /// Signed SDM byte: staged in bits 15:8, then committed in both bytes.
+    gpc_sdm: u32,
+    gpc_pll_entry: u32,
+    /// Bits of the GPC PLL control compared at admission. The M2000M enters with bit 4 set
+    /// after a stock-prepared boot and leaves a restore with it clear; both are admitted.
+    gpc_pll_entry_mask: u32,
+    /// The GPC fallback divider (`0x1371d0`) and the hub fallback dividers, unchanged by the
+    /// transition.
+    gpc_divider: u32,
+    hub_divider: u32,
+    hubk07_source: u32,
+    hubk07_coeff: u32,
+    hubk06_coeff: u32,
+    /// Admitted HUBK06 (source, divider) entry pairs.
+    hubk06_entries: [(u32, u32); 2],
+    hubk06_divider_mask: u32,
+}
+
+const BOARDS: [Board; 2] = [
+    // EVGA GTX 750 Ti (#798, #1201). Boost duty 0x48 = 1.050 V per this board's voltage table.
+    Board {
+        device_id: 0x1380,
+        subsystem_id: 0x3751_3842,
+        boot_duty: 0x3a,
+        boost_duty: 0x48,
+        gpc_n: 36,
+        gpc_sdm: 0x08,
+        gpc_pll_entry: PLL_IDLE,
+        gpc_pll_entry_mask: u32::MAX,
+        gpc_divider: FALLBACK_DIVIDER,
+        hub_divider: FALLBACK_DIVIDER,
+        hubk07_source: 0x2000_0003,
+        hubk07_coeff: 0x12c13,
+        hubk06_coeff: 0x1220f,
+        hubk06_entries: [(0x2000_0003, FALLBACK_DIVIDER), (0x6000_0003, 0x8120_0002)],
+        hubk06_divider_mask: 0x3f00,
+    },
+    // Dell Quadro M2000M. Entry values: read-only reads under nvidia_rs after a stock-prepared
+    // boot. Targets: GPC N/SDM, hub coefficients, HUBK06 divider field and duty 0x4c as read
+    // back (read-only) from this board under stock 580 at its 1,137 MHz P0 point [O]; N = 40
+    // with SDM -8 gives the VBIOS VPstate row-0 clock (1,137 MHz).
+    Board {
+        device_id: 0x13b0,
+        subsystem_id: 0x06d9_1028,
+        boot_duty: 0x34,
+        boost_duty: 0x4c,
+        gpc_n: 40,
+        gpc_sdm: 0xf8,
+        gpc_pll_entry: PLL_IDLE,
+        gpc_pll_entry_mask: !0x10,
+        gpc_divider: 0x8710_0202,
+        hub_divider: 0x8710_0202,
+        hubk07_source: 0x0000_0003,
+        hubk07_coeff: 0x11f0c,
+        hubk06_coeff: 0x13013,
+        hubk06_entries: [(0x4000_0003, 0x8710_0002), (0x4000_0003, 0x8710_0002)],
+        hubk06_divider_mask: 0x3f,
+    },
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockError {
     UnsupportedBoard,
@@ -100,6 +184,7 @@ enum Stage {
 #[must_use = "retain this state until the graphics clocks are restored"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct SavedGraphicsClock {
+    board: &'static Board,
     hubk06_source: u32,
     hubk06_divider: u32,
     /// Entry `0x137004` and `0x137010`: the latched N/P and detector scale the stock down
@@ -206,9 +291,10 @@ fn capture(
     device_id: u16,
     subsystem_id: u32,
 ) -> Result<SavedGraphicsClock, ClockError> {
-    if device_id != 0x1380 || subsystem_id != 0x3751_3842 {
-        return Err(ClockError::UnsupportedBoard);
-    }
+    let board: &'static Board = BOARDS
+        .iter()
+        .find(|b| b.device_id == device_id && b.subsystem_id == subsystem_id)
+        .ok_or(ClockError::UnsupportedBoard)?;
     check(io, BOOT0, 0xfff0_0000, 0x1170_0000)?;
     // Admission (our policy; stock's transition accepts any latched N and P). Both paths run
     // the latched N at P = 1 with the GPC on the PLL at the raised voltage, and restore writes
@@ -225,9 +311,9 @@ fn capture(
     }
     for (offset, mask, value) in [
         (PWM_PERIOD, u32::MAX, PERIOD),
-        (PWM_DUTY, u32::MAX, BOOT_DUTY),
+        (PWM_DUTY, u32::MAX, board.boot_duty),
         (MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0),
-        (GPC_PLL, u32::MAX, PLL_IDLE),
+        (GPC_PLL, board.gpc_pll_entry_mask, board.gpc_pll_entry),
         // The stock transition (`_nv020801rm`) accepts any latched N and P, detector
         // scale, detector limits and SDM low byte: it rewrites or carries them. M is
         // carried into the final coefficient, so it must already be 8.
@@ -238,26 +324,29 @@ fn capture(
         (GPC_REF_SOURCE, u32::MAX, 3),
         (GPC_REF_DIVIDER, u32::MAX, 0x8710_0606),
         (GPC_SOURCE, u32::MAX, 3),
-        (GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+        (GPC_DIVIDER, u32::MAX, board.gpc_divider),
         (HUBK07_PLL, u32::MAX, PLL_IDLE),
         (HUBK07_REF_SOURCE, u32::MAX, 3),
-        (HUBK07_REF_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
-        (HUBK07_SOURCE, u32::MAX, 0x2000_0003),
-        (HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+        (HUBK07_REF_DIVIDER, u32::MAX, board.hub_divider),
+        (HUBK07_SOURCE, u32::MAX, board.hubk07_source),
+        (HUBK07_DIVIDER, u32::MAX, board.hub_divider),
         (HUBK06_PLL, u32::MAX, PLL_IDLE),
         (HUBK06_REF_SOURCE, u32::MAX, 3),
-        (HUBK06_REF_DIVIDER, u32::MAX, FALLBACK_DIVIDER),
+        (HUBK06_REF_DIVIDER, u32::MAX, board.hub_divider),
     ] {
         check(io, offset, mask, value)?;
     }
     let hubk06_source = read(io, HUBK06_SOURCE)?;
-    let hubk06_divider = match hubk06_source {
-        0x2000_0003 => FALLBACK_DIVIDER,
-        0x6000_0003 => 0x8120_0002,
-        value => {
+    let hubk06_divider = match board
+        .hubk06_entries
+        .iter()
+        .find(|(source, _)| *source == hubk06_source)
+    {
+        Some((_, divider)) => *divider,
+        None => {
             return Err(ClockError::Readback {
                 offset: HUBK06_SOURCE,
-                value,
+                value: hubk06_source,
             });
         }
     };
@@ -272,6 +361,7 @@ fn capture(
     }
     let entry_scale = read(io, GPC_DETECTOR_SCALE)?;
     Ok(SavedGraphicsClock {
+        board,
         hubk06_source,
         hubk06_divider,
         entry_coeff,
@@ -289,7 +379,11 @@ fn set_detector_scale(io: &mut impl RegisterIo, scale: u32) -> Result<(), ClockE
     write(io, GPC_DETECTOR_CONTROL, control)
 }
 
-fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Result<(), ClockError> {
+fn enable_gpc(
+    io: &mut impl RegisterIo,
+    board: &Board,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), ClockError> {
     // The adaptive PLL starts from the latched N at P=2 (`_nv020801rm` writes P=2
     // whatever the latched P). The post-mux divider write changes P to 1 before the
     // N/SDM update.
@@ -332,8 +426,8 @@ fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Resul
     // byte. The completion bit is independent of PLL lock.
     let sdm = read(io, GPC_SDM)?;
     write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
-    write(io, GPC_SDM, (sdm & !0xff00) | 0x0800)?;
-    change(io, GPC_COEFF, 0xff00, GPC_N << 8)?;
+    write(io, GPC_SDM, (sdm & !0xff00) | (board.gpc_sdm << 8))?;
+    change(io, GPC_COEFF, 0xff00, board.gpc_n << 8)?;
     write(io, GPC_UPDATE, limits | UPDATE_SETUP | UPDATE_TRIGGER)?;
     check(
         io,
@@ -348,11 +442,15 @@ fn enable_gpc(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Resul
         io,
         GPC_COMPLETION,
         UPDATE_DONE | 0xff,
-        UPDATE_DONE | GPC_N,
+        UPDATE_DONE | board.gpc_n,
         GPC_UPDATE_WAIT_US,
         delay_us,
     )?;
-    write(io, GPC_SDM, (sdm & !0xffff) | 0x0808)?;
+    write(
+        io,
+        GPC_SDM,
+        (sdm & !0xffff) | (board.gpc_sdm << 8) | board.gpc_sdm,
+    )?;
     write(io, GPC_UPDATE, limits | UPDATE_SETUP)?;
     write(io, GPC_UPDATE, limits)
 }
@@ -362,10 +460,11 @@ fn enable_hub_pll(
     control: u32,
     ref_source: u32,
     ref_divider: u32,
+    divider_value: u32,
     coeff: u32,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    write(io, ref_divider, FALLBACK_DIVIDER)?;
+    write(io, ref_divider, divider_value)?;
     write(io, ref_source, 3)?;
     write(io, control + 4, coeff)?;
     write(io, control, PLL_IDLE | PLL_ENABLE)?;
@@ -386,10 +485,11 @@ fn boost(
     saved: &mut SavedGraphicsClock,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), ClockError> {
-    set_voltage(io, BOOST_DUTY, delay_us)?;
+    let b = saved.board;
+    set_voltage(io, b.boost_duty, delay_us)?;
 
     saved.stage = Stage::Gpc;
-    enable_gpc(io, delay_us)?;
+    enable_gpc(io, b, delay_us)?;
 
     saved.stage = Stage::HubK07;
     enable_hub_pll(
@@ -397,7 +497,8 @@ fn boost(
         HUBK07_PLL,
         HUBK07_REF_SOURCE,
         HUBK07_REF_DIVIDER,
-        0x12c13,
+        b.hub_divider,
+        b.hubk07_coeff,
         delay_us,
     )?;
     change(io, MUX, HUBK07_MUX_BIT, HUBK07_MUX_BIT)?;
@@ -410,10 +511,11 @@ fn boost(
         HUBK06_PLL,
         HUBK06_REF_SOURCE,
         HUBK06_REF_DIVIDER,
-        0x1220f,
+        b.hub_divider,
+        b.hubk06_coeff,
         delay_us,
     )?;
-    change(io, HUBK06_DIVIDER, 0x3f00, 0)?;
+    change(io, HUBK06_DIVIDER, b.hubk06_divider_mask, 0)?;
     change(
         io,
         HUBK06_SOURCE,
@@ -423,24 +525,36 @@ fn boost(
     change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, HUBK06_SOURCE_PLL)?;
 
     for (offset, mask, value) in [
-        (GPC_COEFF, u32::MAX, 0x12408),
+        (GPC_COEFF, u32::MAX, 0x10008 | (b.gpc_n << 8)),
         (GPC_UPDATE, UPDATE_SETUP | UPDATE_TRIGGER, 0),
-        (GPC_SDM, u32::MAX, 0x0200_0808),
+        (
+            GPC_SDM,
+            u32::MAX,
+            0x0200_0000 | (b.gpc_sdm << 8) | b.gpc_sdm,
+        ),
         (GPC_PLL, PLL_ACTIVE, PLL_ACTIVE),
         (GPC_SOURCE, u32::MAX, 0x1000_0003),
         (HUBK07_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
-        (HUBK07_PLL + 4, u32::MAX, 0x12c13),
-        (HUBK07_SOURCE, u32::MAX, 0x3000_0003),
+        (HUBK07_PLL + 4, u32::MAX, b.hubk07_coeff),
+        (HUBK07_SOURCE, u32::MAX, b.hubk07_source | SOURCE_PLL),
         (HUBK06_PLL, PLL_ACTIVE, PLL_ENABLE | PLL_SYNC | PLL_LOCKED),
-        (HUBK06_PLL + 4, u32::MAX, 0x1220f),
-        (HUBK06_DIVIDER, u32::MAX, 0x8120_0002),
-        (HUBK06_SOURCE, u32::MAX, 0x6000_0103),
+        (HUBK06_PLL + 4, u32::MAX, b.hubk06_coeff),
+        (
+            HUBK06_DIVIDER,
+            u32::MAX,
+            saved.hubk06_divider & !b.hubk06_divider_mask,
+        ),
+        (
+            HUBK06_SOURCE,
+            u32::MAX,
+            saved.hubk06_source | HUBK06_SOURCE_DIVIDER | HUBK06_SOURCE_PLL,
+        ),
         (
             MUX,
             GPC_MUX_BIT | HUBK07_MUX_BIT,
             GPC_MUX_BIT | HUBK07_MUX_BIT,
         ),
-        (PWM_DUTY, u32::MAX, BOOST_DUTY),
+        (PWM_DUTY, u32::MAX, b.boost_duty),
     ] {
         check(io, offset, mask, value)?;
     }
@@ -601,7 +715,8 @@ fn restore_routes_and_voltage(
 ) -> Result<(), ClockError> {
     if saved.stage >= Stage::HubK06 {
         change(io, HUBK06_SOURCE, HUBK06_SOURCE_PLL, 0)?;
-        change(io, HUBK06_DIVIDER, 0x3f00, saved.hubk06_divider & 0x3f00)?;
+        let mask = saved.board.hubk06_divider_mask;
+        change(io, HUBK06_DIVIDER, mask, saved.hubk06_divider & mask)?;
         change(
             io,
             HUBK06_SOURCE,
@@ -616,8 +731,8 @@ fn restore_routes_and_voltage(
         change(io, HUBK07_SOURCE, SOURCE_PLL, 0)?;
         change(io, MUX, HUBK07_MUX_BIT, 0)?;
         check(io, MUX, HUBK07_MUX_BIT, 0)?;
-        check(io, HUBK07_SOURCE, u32::MAX, 0x2000_0003)?;
-        check(io, HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
+        check(io, HUBK07_SOURCE, u32::MAX, saved.board.hubk07_source)?;
+        check(io, HUBK07_DIVIDER, u32::MAX, saved.board.hub_divider)?;
         disable_pll(io, HUBK07_PLL, &mut delay_us)?;
     }
     if saved.stage >= Stage::Gpc {
@@ -631,7 +746,7 @@ fn restore_routes_and_voltage(
         change(io, MUX, GPC_MUX_BIT, 0)?;
         check(io, MUX, GPC_MUX_BIT, 0)?;
         check(io, GPC_SOURCE, u32::MAX, 3)?;
-        check(io, GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
+        check(io, GPC_DIVIDER, u32::MAX, saved.board.gpc_divider)?;
         change(io, GPC_UPDATE, UPDATE_TRIGGER | UPDATE_SETUP, 0)?;
         change(io, GPC_DETECTOR_CONTROL, DETECTOR_WRITE_ENABLE, 0)?;
         check(io, GPC_UPDATE, UPDATE_TRIGGER | UPDATE_SETUP, 0)?;
@@ -640,12 +755,12 @@ fn restore_routes_and_voltage(
     }
     check(io, MUX, GPC_MUX_BIT | HUBK07_MUX_BIT, 0)?;
     check(io, GPC_SOURCE, u32::MAX, 3)?;
-    check(io, GPC_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
-    check(io, HUBK07_SOURCE, u32::MAX, 0x2000_0003)?;
-    check(io, HUBK07_DIVIDER, u32::MAX, FALLBACK_DIVIDER)?;
+    check(io, GPC_DIVIDER, u32::MAX, saved.board.gpc_divider)?;
+    check(io, HUBK07_SOURCE, u32::MAX, saved.board.hubk07_source)?;
+    check(io, HUBK07_DIVIDER, u32::MAX, saved.board.hub_divider)?;
     check(io, HUBK06_SOURCE, u32::MAX, saved.hubk06_source)?;
     check(io, HUBK06_DIVIDER, u32::MAX, saved.hubk06_divider)?;
-    set_voltage(io, BOOT_DUTY, &mut delay_us)
+    set_voltage(io, saved.board.boot_duty, &mut delay_us)
 }
 
 #[cfg(test)]

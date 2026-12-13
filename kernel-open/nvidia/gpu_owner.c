@@ -631,7 +631,7 @@ void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u
 }
 static bool gm107_p0_boost;
 module_param(gm107_p0_boost, bool, 0400);
-MODULE_PARM_DESC(gm107_p0_boost, "Opt-in GM107 graphics clock boost on the qualified EVGA GTX 750 Ti (10de:1380, 3842:3751) only: raised once per runtime session after engine bring-up, restored and verified when the session ends; any other board or entry state keeps its clock (default: 0)");
+MODULE_PARM_DESC(gm107_p0_boost, "Opt-in GM107 graphics clock boost on the qualified boards only (EVGA GTX 750 Ti 10de:1380 3842:3751; Dell Quadro M2000M 10de:13b0 1028:06d9): raised once per runtime session after engine bring-up, restored and verified when the session ends; any other board or entry state keeps its clock (default: 0)");
 bool nv_rs_gm107_p0_boost(void) { return gm107_p0_boost; }
 /* Subsystem device in bits 31:16, subsystem vendor in bits 15:0. */
 u32 nv_rs_pci_subsystem_id(struct nv_rs_pci *pci)

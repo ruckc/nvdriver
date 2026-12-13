@@ -984,3 +984,105 @@ fn a_restore_that_reports_success_after_a_silently_dropped_write_is_complete() {
 // The attachment tests use this module's register mock and helpers.
 #[path = "gm107_p0_attach_tests.rs"]
 mod attach;
+
+// Dell Quadro M2000M (10de:13b0, 1028:06d9) entry state: read-only BAR0 reads under nvidia_rs
+// after a stock-prepared boot (2026-12-13).
+const M2000M_BASELINE: &[(u32, u32)] = &[
+    (0x000000, 0x117300a2),
+    (0x020340, 0x60),
+    (0x020344, 0x34),
+    (0x137000, 0x10010),
+    (0x137004, 0x21408),
+    (0x13700c, 0x02000000),
+    (0x137010, 0xf19),
+    (0x137014, 0xe6001e00),
+    (0x13701c, 0x41001f14),
+    (0x1328a0, 0x01010014),
+    (0x137120, 3),
+    (0x137140, 0x87100606),
+    (0x137160, 3),
+    (0x1371d0, 0x87100202),
+    (0x137100, 0),
+    (0x137040, 0x10000),
+    (0x137044, 0x13a17),
+    (0x137128, 3),
+    (0x137148, 0x87100202),
+    (0x137168, 3),
+    (0x1371d8, 0x87100202),
+    (0x1370e0, 0x10000),
+    (0x1370e4, 0x14f20),
+    (0x13713c, 3),
+    (0x13715c, 0x87100202),
+    (0x13717c, 0x40000003),
+    (0x13726c, 0x87100002),
+];
+
+fn m2000m_io() -> Io {
+    Io {
+        regs: M2000M_BASELINE.iter().copied().collect(),
+        ..Io::default()
+    }
+}
+
+#[test]
+fn m2000m_boosts_to_its_p0_point_and_restores_its_entry_routes() {
+    let mut io = m2000m_io();
+    let saved = boost_gm107_p0(&mut io, 0x13b0, 0x06d9_1028, |_| {}).unwrap();
+    // The values stock 580 leaves on this board at its 1,137 MHz point (read-only, [O]).
+    for (offset, expected) in [
+        (GPC_COEFF, 0x12808),
+        (GPC_SDM, 0x0200_f8f8),
+        (GPC_SOURCE, 0x1000_0003),
+        (MUX, 5),
+        (HUBK07_PLL + 4, 0x11f0c),
+        (HUBK07_SOURCE, 0x1000_0003),
+        (HUBK06_PLL + 4, 0x13013),
+        (HUBK06_SOURCE, 0x4000_0103),
+        (HUBK06_DIVIDER, 0x8710_0000),
+        (PWM_DUTY, 0x4c),
+    ] {
+        assert_eq!(io.regs[&offset], expected, "{offset:#x}");
+    }
+    // The fallback dividers are never rewritten with the 750 Ti's value.
+    assert!(!io
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::Write(_, FALLBACK_DIVIDER))));
+    restore_gm107_p0(&mut io, saved, |_| {}).unwrap();
+    for (offset, expected) in [
+        (MUX, 0),
+        (GPC_SOURCE, 3),
+        (GPC_COEFF, 0x21408),
+        (HUBK07_SOURCE, 3),
+        (HUBK06_SOURCE, 0x4000_0003),
+        (HUBK06_DIVIDER, 0x8710_0002),
+        (GPC_DIVIDER, 0x8710_0202),
+        (PWM_DUTY, 0x34),
+    ] {
+        assert_eq!(io.regs[&offset], expected, "{offset:#x}");
+    }
+    assert_eq!(io.regs[&GPC_PLL] & PLL_ACTIVE, 0);
+    // The restored state is admitted again (bit 4 of the PLL control is clear now).
+    verify_gm107_p0_entry(&mut io, 0x13b0, 0x06d9_1028).unwrap();
+    let again = boost_gm107_p0(&mut io, 0x13b0, 0x06d9_1028, |_| {}).unwrap();
+    restore_gm107_p0(&mut io, again, |_| {}).unwrap();
+}
+
+#[test]
+fn m2000m_profile_refuses_the_750_ti_routes_and_vice_versa() {
+    let mut io = Io::default();
+    assert_eq!(
+        boost_gm107_p0(&mut io, 0x13b0, 0x06d9_1028, |_| {}).unwrap_err(),
+        BoostError::Preflight(ClockError::Readback {
+            offset: PWM_DUTY,
+            value: 0x3a
+        })
+    );
+    let mut io = m2000m_io();
+    assert!(matches!(
+        boost_gm107_p0(&mut io, 0x1380, 0x3751_3842, |_| {}).unwrap_err(),
+        BoostError::Preflight(ClockError::Readback { .. })
+    ));
+    // Neither refusal wrote anything.
+    assert!(!io.events.iter().any(|e| matches!(e, Event::Write(..))));
+}
