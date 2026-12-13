@@ -1,0 +1,1 @@
+[   27.000304] nvidia_rs 0000:01:00.0: GM107 P0 boost: refused, clock left as found (state 1, cause 3, register 0x020344, value 0x00000032)

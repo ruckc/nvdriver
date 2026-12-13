@@ -1,0 +1,5 @@
+        GPU Shutdown Temp                              : 101 C
+        GPU Slowdown Temp                              : 96 C
+        GPU Max Operating Temp                         : N/A
+        GPU Target Temperature                         : 92 C
+        Memory Max Operating Temp                      : N/A
