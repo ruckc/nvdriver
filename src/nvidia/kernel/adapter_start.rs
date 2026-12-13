@@ -3528,6 +3528,13 @@ fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Atta
             if attachment.state() == nv_rs_core::gpu::gm107_p0_attach::State::Boosted
                 && effective_force_pcie_gen(pci) >= 2
             {
+                // Read the entry speed here: the override raises the upstream port's target
+                // first, which can retrain the link before its own first read.
+                let entry = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                )
+                .read_link_status(&mut io)
+                .map_or(0, |status| status.speed as u32);
                 let result = apply_opt_in_pcie_gen_override(
                     pci,
                     &mut io,
@@ -3535,10 +3542,8 @@ fn gm107_boost_start(lease: &GpuLease) -> nv_rs_core::gpu::gm107_p0_attach::Atta
                     |us| unsafe { nv_rs_os_busy_us(us) },
                 );
                 let (attempted, before, target, after) = match result {
-                    Some((before, target, after)) => {
-                        (1, before as u32, target as u32, after as u32)
-                    }
-                    None => (0, 0, 0, 0),
+                    Some((_, target, after)) => (1, entry, target as u32, after as u32),
+                    None => (0, entry, 0, 0),
                 };
                 unsafe { nv_rs_gm107_pcie_log(pci, attempted, before, target, after) };
             }

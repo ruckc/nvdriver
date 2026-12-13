@@ -673,7 +673,7 @@ void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 of
                  text, state, kind, offset, value);
 }
 /* The opt-in PCIe speed change run after a confirmed GM107 boost (force_pcie_gen). Speeds are
- * PCIe generations; attempted = 0 means the override did not run (not requested or not needed). */
+ * PCIe generations (before is read ahead of the override); attempted = 0 means the override did not run. */
 void nv_rs_gm107_pcie_log(struct nv_rs_pci *pci, u32 attempted, u32 before, u32 target, u32 after)
 {
     if (!pci)
