@@ -672,6 +672,17 @@ void nv_rs_gm107_p0_boost_log(struct nv_rs_pci *pci, u32 state, u32 kind, u32 of
                  "GM107 P0 boost: %s (state %u, cause %u, register 0x%06x, value 0x%08x)\n",
                  text, state, kind, offset, value);
 }
+/* The opt-in PCIe speed change run after a confirmed GM107 boost (force_pcie_gen). Speeds are
+ * PCIe generations; attempted = 0 means the override did not run (not requested or not needed). */
+void nv_rs_gm107_pcie_log(struct nv_rs_pci *pci, u32 attempted, u32 before, u32 target, u32 after)
+{
+    if (!pci)
+        return;
+    dev_info(nv_rs_pci_device(pci),
+             "GM107 P0 boost: PCIe speed change %s (Gen%u -> target Gen%u, now Gen%u)\n",
+             attempted ? (after >= target ? "done" : "FAILED") : "not attempted",
+             before, target, after);
+}
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 {
     pr_info("nvidia_rs: GV100 P0 boost active: GPC %u.%u -> %u.%u MHz, XBAR %u.%u MHz\n",
