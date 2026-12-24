@@ -2928,6 +2928,10 @@ fn prepare_gm107_netlist(
     )
     .ok()?;
     pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    // LOCAL TEST e3e: hand netlist regions 4/5/7 (bundle, ctx, method) to the port's golden
+    // context step (NVD20_LISTS), as the port's nvd13_prepare did.
+    #[cfg(not(nv_rs_edu_guest))]
+    local_e3e_fill_lists(output);
     drop(workspace);
     Some(Gm107NetlistStorage { storage, bytes })
 }
@@ -2946,15 +2950,22 @@ fn boot_gm107_netlist_fecs(
     let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
         return Ok(None);
     };
-    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
-        ChipId::Gm107,
-        &images,
-        &mut McRegisters(guard),
-        &mut |us| {
-            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
-            unsafe { nv_rs_os_busy_us(us) }
-        },
-    );
+    let mut delay = |us: u32| {
+        // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+        unsafe { nv_rs_os_busy_us(us) }
+    };
+    // LOCAL (m2000m): #1822's reset, then the GR non-context init (NVD-20 R2), then #1822's load.
+    let result = (|| {
+        pre_gsp_boot::reset_gm107_gr_and_wait_scrub(ChipId::Gm107, &mut McRegisters(guard), &mut delay)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        local_e3e_gr_init(guard, netlist.bytes());
+        pre_gsp_boot::load_and_start_gm107_fecs_gpccs(
+            ChipId::Gm107,
+            &images,
+            &mut McRegisters(guard),
+            &mut delay,
+        )
+    })();
     let errno = |err| match err {
         Gm107FecsError::ScrubTimeout
         | Gm107FecsError::ReadyTimeout
@@ -4842,4 +4853,79 @@ mod pm_verify_tests {
         );
         assert!(later_stage_ran);
     }
+}
+
+/// LOCAL TEST e3e: BAR0 guard as the port's `Nvd20Io`.
+#[cfg(not(nv_rs_edu_guest))]
+struct LocalNvd20Guard<'a> {
+    guard: &'a mut LockedGpuRegisters,
+}
+#[cfg(not(nv_rs_edu_guest))]
+impl crate::rmapi_engine::Nvd20Io for LocalNvd20Guard<'_> {
+    fn rd(&mut self, addr: u32) -> u32 {
+        self.guard.read(addr).unwrap_or(u32::MAX)
+    }
+    fn wr(&mut self, addr: u32, val: u32) {
+        let _ = self.guard.write(addr, val);
+    }
+    fn udelay(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn local_e3e_region(netlist: &[u8], id: u32) -> Option<&[u8]> {
+    use nv_rs_core::gpu::gr_netlist;
+    let parsed = gr_netlist::Netlist::parse(
+        netlist,
+        gr_netlist::Limits { max_bytes: netlist.len(), max_regions: 4096 },
+    )
+    .ok()?;
+    let r = parsed.get(id)?;
+    let base = netlist.as_ptr() as usize;
+    let off = r.bytes.as_ptr() as usize - base;
+    netlist.get(off..off + r.bytes.len())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn local_e3e_gr_init(guard: &mut LockedGpuRegisters, netlist: &[u8]) {
+    let nonctx = local_e3e_region(netlist, 6).unwrap_or(&[]);
+    let mut io = LocalNvd20Guard { guard };
+    let topo = crate::rmapi_engine::nvd20_topology(&mut io);
+    if topo.gpc_nr == 0 || topo.tpc_total == 0 {
+        return;
+    }
+    let _ = crate::rmapi_engine::nvd20_gr_init(&mut io, &topo, nonctx);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn local_e3e_fill_lists(netlist: &[u8]) {
+    let dst = unsafe { &mut *core::ptr::addr_of_mut!(crate::rmapi_engine::NVD20_LISTS) };
+    dst.ready = false;
+    let mut at = 0usize;
+    let mut ok = true;
+    let mut place = |id: u32| -> (usize, usize) {
+        let Some(src) = local_e3e_region(netlist, id) else {
+            ok = false;
+            return (0, 0);
+        };
+        let l = src.len();
+        if l == 0 || at + l > crate::rmapi_engine::NVD20_LIST_BYTES {
+            ok = false;
+            return (0, 0);
+        }
+        for (i, b) in src.iter().enumerate() {
+            unsafe { core::ptr::write_volatile(dst.buf.as_mut_ptr().add(at + i), *b) };
+        }
+        let r = (at, l);
+        at += l;
+        r
+    };
+    let (b, c, m) = (place(4), place(5), place(7));
+    dst.bundle = b;
+    dst.ctx = c;
+    dst.method = m;
+    dst.ready = ok;
 }
