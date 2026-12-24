@@ -11930,6 +11930,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
 
     /// 0x503c under a subdevice (`_nv059452rm`).
     fn third_party_p2p(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        // NVD-21: stock 580 refuses NV50_THIRD_PARTY_P2P on Maxwell (NV_ERR_NOT_SUPPORTED, seen on a GM107), and CUDA
+        // then registers no vidmem with it.
+        if let Some(device) = self.device_above(object) {
+            if self
+                .gpus
+                .facts(device.gpu_id)
+                .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120))
+            {
+                return status::NOT_SUPPORTED;
+            }
+        }
         let result = vaspace::p2p_type(params);
         if result != status::OK {
             return result;
@@ -13051,6 +13062,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 class_on: &class_on,
             },
         );
+        self.engine
+            .note(9, object.class, result.0, object.parent, object.handle);
         if result != status::OK {
             return result;
         }
@@ -18083,11 +18096,13 @@ mod waiter_tests {
             address: 0x4_0000_0000,
             entries: 16,
             sysmem: false,
+            v1: false,
         };
         let pdb2 = PageDir {
             address: 0x5_0000_0000,
             entries: 16,
             sysmem: false,
+            v1: false,
         };
         classes
             .insert_entry(mk_device(1, 0x80, sid1, None))
@@ -18192,6 +18207,7 @@ mod waiter_tests {
             address: 0x6_0000_0000,
             entries: 16,
             sysmem: false,
+            v1: false,
         };
         classes
             .insert_entry(mk_child(1, 0x90f1, 0x80, Kind::VaSpace))
@@ -18369,11 +18385,13 @@ mod waiter_tests {
             address: 0x7_0000_0000,
             entries: 16,
             sysmem: false,
+            v1: false,
         };
         let pdb_alt = PageDir {
             address: 0x8_0000_0000,
             entries: 16,
             sysmem: false,
+            v1: false,
         };
         classes
             .insert_entry(mk_device(1, 0x80, sid1, Some(pdb1)))
@@ -18850,11 +18868,13 @@ mod lowest_indexed_slot_tests {
             address: 0x1000_0000,
             entries: 1024,
             sysmem: false,
+            v1: false,
         };
         let pdb_b = PageDir {
             address: 0x2000_0000,
             entries: 1024,
             sysmem: false,
+            v1: false,
         };
 
         let dev_entry = Entry {
