@@ -1476,6 +1476,34 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
     pr_info("nvidia_rs: GV100 NVLink HSHUB gpu=0x%08x peer=%u mask=0x%02x cfg0=0x%08x cfg1=0x%08x cfg2=0x%08x\n",
             gpu_id, peer_id, link_mask, cfg0, cfg1, cfg2);
 }
+void nv_rs_nvd9_log(u32 tag, u32 a, u32 b, u32 c, u32 d)
+{
+    pr_info("nvidia_rs: NVD9 tag=%u a=0x%x b=0x%x c=0x%x d=0x%x\n", tag, a, b, c, d);
+}
+void nv_rs_gm107_pbdma_snapshot(const char *site, u32 id, u32 status_before,
+                              u32 enable, u32 pending, u32 status_after,
+                              u32 pending_after, u32 count, u32 sampled)
+{
+    pr_info("nvidia_rs: gm107_pbdma_snapshot site=%s id=%u status_before=0x%x enable=0x%x pending=0x%x status_after=0x%x pending_after=0x%x count=%u sampled=0x%x\n",
+            site, id, status_before, enable, pending, status_after,
+            pending_after, count, sampled);
+}
+void nv_rs_gm107_pbdma_unit(const char *site, u32 unit, u32 intr0, u32 enable0,
+                          u32 intr1, u32 enable1, u32 channel_state)
+{
+    pr_info("nvidia_rs: gm107_pbdma_unit site=%s unit=%u intr0=0x%x enable0=0x%x intr1=0x%x enable1=0x%x channel_state=0x%x\n",
+            site, unit, intr0, enable0, intr1, enable1, channel_state);
+}
+void nv_rs_gm107_lifecycle(const char *site, u64 start_ns, u64 end_ns, const u32 words[18])
+{
+    pr_info("nvidia_rs: gm107_lifecycle site=%s start_ns=%llu end_ns=%llu "
+            "chstat=0x%x pmc_enable=0x%x gr0=0x%x ce2=0x%x gr_reset=0x%x fecs_reset=0x%x "
+            "gr_fifo=0x%x gr_intr=0x%x live=0x%x chid=0x%x gp_fetch=0x%x intr0=0x%x "
+            "enable0=0x%x intr1=0x%x fifo_intr=0x%x units=0x%x runlist0=0x%x chstat_end=0x%x\n",
+            site, start_ns, end_ns, words[0], words[1], words[2], words[3],
+            words[4], words[5], words[6], words[7], words[8], words[9], words[10],
+            words[11], words[12], words[13], words[14], words[15], words[16], words[17]);
+}
 #define NV_RS_MAX_RUNTIME_OWNERS 32
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];

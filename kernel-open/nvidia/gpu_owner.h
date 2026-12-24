@@ -134,6 +134,13 @@ void nv_rs_nvlink_boot_log(u32 gpu_id, bool booted, u32 status, u32 dlcmd_mask, 
                            u32 cmd0_pll, u32 cmd0_phy);
 void nv_rs_nvlink_link_log(u32 gpu_a, u32 link_a, u32 gpu_b, u32 link_b, u32 state_a, u32 state_b);
 void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u32 cfg1, u32 cfg2);
+void nv_rs_nvd9_log(u32 tag, u32 a, u32 b, u32 c, u32 d);
+void nv_rs_gm107_pbdma_snapshot(const char *site, u32 id, u32 status_before,
+                              u32 enable, u32 pending, u32 status_after,
+                              u32 pending_after, u32 count, u32 sampled);
+void nv_rs_gm107_pbdma_unit(const char *site, u32 unit, u32 intr0, u32 enable0,
+                          u32 intr1, u32 enable1, u32 channel_state);
+void nv_rs_gm107_lifecycle(const char *site, u64 start_ns, u64 end_ns, const u32 words[18]);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
