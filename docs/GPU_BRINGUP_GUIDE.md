@@ -449,6 +449,7 @@ the driver proved the head was handed off.
 ### Decoding Common `bringup note` & RM Control Logs
 - `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
 - `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
+- `4c47007c`: a Maxwell GPU got no flush page of its own (value: the errno), so `0x100c10` keeps the address the last driver left. Behind an IOMMU that translates, expect DMAR read faults at that address.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
 - `47530001`..`47530003`: GSP-RM boot milestones.
 - `fb_size=0x...` in bring-up logs: **BAR1 aperture size, not total VRAM** (mapped from `gpu.bar1_size` in `rmapi_node.rs`); total VRAM is reported on the `FB length` line in the same `dmesg` output.
