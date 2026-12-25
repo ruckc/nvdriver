@@ -2224,7 +2224,7 @@ impl SysmemPageTree {
             for i in 0..512u64 {
                 if !self.write_pte_v1(va + i * PAGE_4K, pte + (i << 8)) {
                     self.unmap_range(va, i * PAGE_4K);
-                    return HugeMapResult::NoMemory;
+                    return HugeMapResult::NoMemory(0);
                 }
             }
             return HugeMapResult::Mapped;
@@ -2579,10 +2579,10 @@ impl SysmemPageTree {
                 let off = i as u64 * PAGE_4K;
                 if !self.write_pte_v1(va + off, pte) {
                     self.unmap_range(va, off);
-                    return false;
+                    return Err(0);
                 }
             }
-            return true;
+            return Ok(());
         }
         let (_, _, _, i0, ip) = self.indices(va);
         let start_ip = usize::from(ip);
@@ -4411,8 +4411,8 @@ where
             for slot in dma_buf[..n].iter_mut() {
                 *slot = mmu_v2::sysmem_pte_from_template(tpl, *slot, tree_v3);
             }
-            if !tree.write_pte_4k_batch_converted(va, &dma_buf[..n]) {
-                return Err(no_mem(cur));
+            if tree.write_pte_4k_batch_converted(va, &dma_buf[..n]).is_err() {
+                return Err(host_pte_no_mem(cur));
             }
             cur += (n as u64) * PAGE_4K;
             continue;
@@ -6469,7 +6469,7 @@ impl Backend for KernelUvmBackend {
                     return Ok(status::NO_MEMORY);
                 }
                 let pte = mmu_v2::sysmem_pte_from_template(tpl, dma, tree_v3);
-                if !tree.write_pte_4k_batch_converted(va, &[pte]) {
+                if tree.write_pte_4k_batch_converted(va, &[pte]).is_err() {
                     return Ok(status::NO_MEMORY);
                 }
                 tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);

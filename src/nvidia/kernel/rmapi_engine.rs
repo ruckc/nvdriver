@@ -2387,10 +2387,6 @@ pub struct LiveEngine {
     /// NVD-20: Maxwell golden context made (R3), and the attribute buffer's size.
     pub nvd20_golden_ok: bool,
     pub nvd20_attrib_bytes: u64,
-    /// NVD-17: Maxwell sysmem flush page (coherent DMA, see nvd17_flush_page_program).
-    pub nvd17_flush_dma: u64,
-    pub nvd17_flush_cpu: usize,
-    pub nvd17_flush_dev: usize,
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
@@ -2680,9 +2676,6 @@ impl LiveEngine {
             dummy_page: 0,
             nvd20_golden_ok: false,
             nvd20_attrib_bytes: 0,
-            nvd17_flush_dma: 0,
-            nvd17_flush_cpu: 0,
-            nvd17_flush_dev: 0,
             rm_default_pdb: 0,
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
@@ -4283,59 +4276,6 @@ impl LiveEngine {
             Ok(()) => status::OK,
             Err(st) => st,
         }
-    }
-
-    /// NVD-17: Maxwell's `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (`0x100c10`) gets a live coherent
-    /// page for the engine's lifetime (master leaves the previous driver's unmapped IOVA).
-    fn nvd17_flush_page_program(&mut self) {
-        if !self.arch_mode.is_maxwell() || self.pci.is_null() {
-            return;
-        }
-        if self.nvd17_flush_cpu == 0 {
-            let mut dma = 0u64;
-            let mut cpu: *mut c_void = core::ptr::null_mut();
-            let mut dev: *mut c_void = core::ptr::null_mut();
-            let mut entries = 0u32;
-            let rc = unsafe {
-                nv_rs_uvm_alloc_fault_ring(self.gpu_id, &mut dma, &mut cpu, &mut dev, &mut entries)
-            };
-            if rc != 0 {
-                unsafe { nv_rs_nvd9_log(0x42, 1, rc as u32, self.gpu_id, 0) };
-                return;
-            }
-            if dev.is_null() || dma == 0 || dma >> 40 != 0 {
-                unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, dma) };
-                unsafe { nv_rs_nvd9_log(0x42, 2, dma as u32, (dma >> 32) as u32, dev.is_null() as u32) };
-                return;
-            }
-            self.nvd17_flush_dma = dma;
-            self.nvd17_flush_cpu = cpu as usize;
-            self.nvd17_flush_dev = dev as usize;
-        }
-        let prev = self.rd32(0x10_0c10);
-        self.wr32(0x10_0c10, (self.nvd17_flush_dma >> 8) as u32);
-        let now = self.rd32(0x10_0c10);
-        unsafe { nv_rs_nvd9_log(0x42, 0, prev, now, self.nvd17_flush_dma as u32) };
-    }
-
-    /// NVD-17: clears `0x100c10` and frees the flush page (engine deactivation).
-    fn nvd17_flush_page_release(&mut self) {
-        if self.nvd17_flush_cpu == 0 {
-            return;
-        }
-        if !self.pci.is_null() {
-            self.wr32(0x10_0c10, 0);
-        }
-        unsafe {
-            nv_rs_uvm_free_fault_ring(
-                self.nvd17_flush_dev as *mut c_void,
-                self.nvd17_flush_cpu as *mut c_void,
-                self.nvd17_flush_dma,
-            )
-        };
-        self.nvd17_flush_dma = 0;
-        self.nvd17_flush_cpu = 0;
-        self.nvd17_flush_dev = 0;
     }
 
     #[inline(never)]
@@ -7759,7 +7699,6 @@ impl LiveEngine {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
-        self.nvd17_flush_page_program();
         let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
@@ -9479,7 +9418,6 @@ impl LiveEngine {
             self.bar1_identity_base = 0;
             self.bar1_identity_bytes = 0;
         }
-        self.nvd17_flush_page_release();
         self.rm_default_pdb = 0;
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
@@ -10304,7 +10242,6 @@ impl LiveEngine {
             self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
-        self.nvd17_flush_page_program();
         let runlist_saved_cursor = self.vram_cursor;
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
